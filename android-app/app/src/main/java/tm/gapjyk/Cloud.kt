@@ -48,6 +48,7 @@ object CloudSync {
 
     fun loggedIn(repo: Repo) = repo.db.setting("cloud_refresh") != null
     fun email(repo: Repo) = repo.db.setting("cloud_email")
+    fun joinCode(repo: Repo) = repo.db.setting("cloud_join_code")
 
     private fun saveTokens(repo: Repo, o: JSONObject) {
         repo.db.setSetting("cloud_access", o.getString("access_token"))
@@ -68,8 +69,35 @@ object CloudSync {
         }
     } catch (e: Exception) { "Internet ýok ýa-da bulut elýetmez" }
 
+    /** Täze bulut hasabyny açmak. Pair(errorOrNull, needsEmailConfirmation). */
+    @Synchronized fun signup(repo: Repo, email: String, password: String): Pair<String?, Boolean> = try {
+        val r = call("POST", "/auth/v1/signup",
+            JSONObject().put("email", email.trim()).put("password", password).toString(), null)
+        if (r.code !in 200..299) failure("Hasap açmak", r.code) to false
+        else {
+            val o = JSONObject(r.body)
+            if (o.has("access_token") && o.has("refresh_token")) {
+                saveTokens(repo, o); repo.db.setSetting("cloud_email", email.trim())
+                repo.db.setSetting("cloud_family", null)
+                null to false
+            } else {
+                null to true
+            }
+        }
+    } catch (e: Exception) { "Internet ýok ýa-da bulut elýetmez" to false }
+
+    @Synchronized fun joinFamily(repo: Repo, code: String, displayName: String): String? = try {
+        val r = authed(repo, "POST", "/rest/v1/rpc/join_family",
+            JSONObject().put("_code", code.trim()).put("_display_name", displayName.trim().ifBlank { "Agza" }).toString())
+        if (r.code !in 200..299) "Kod nädogry ýa-da goşulyp bolmady (${r.code})"
+        else {
+            repo.db.setSetting("cloud_family", null)
+            null
+        }
+    } catch (e: Exception) { "Internet ýok ýa-da bulut elýetmez" }
+
     fun logout(repo: Repo) {
-        listOf("cloud_access", "cloud_refresh", "cloud_uid", "cloud_family", "cloud_email", "cloud_pull", "cloud_push")
+        listOf("cloud_access", "cloud_refresh", "cloud_uid", "cloud_family", "cloud_email", "cloud_join_code", "cloud_pull", "cloud_push")
             .forEach { repo.db.setSetting(it, null) }
     }
 
@@ -103,10 +131,15 @@ object CloudSync {
             }
             val fam = JSONArray(membership.body).getJSONObject(0).getString("family_id")
             repo.db.setSetting("cloud_family", fam)
-            val family = authed(repo, "GET", "/rest/v1/families?select=name&id=eq.$fam")
+            val family = authed(repo, "GET", "/rest/v1/families?select=name,join_code&id=eq.$fam")
             if (family.code != 200) return SyncClient.Result.Fail(failure("Maşgala ady", family.code))
-            JSONArray(family.body).optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() }?.let {
-                if (repo.db.familyName() != it) repo.db.createFamily(it, repo.member)
+            JSONArray(family.body).optJSONObject(0)?.let { obj ->
+                obj.optString("name").takeIf { it.isNotBlank() }?.let {
+                    if (repo.db.familyName() != it) repo.db.createFamily(it, repo.member)
+                }
+                obj.optString("join_code").takeIf { it.isNotBlank() }?.let {
+                    repo.db.setSetting("cloud_join_code", it)
+                }
             }
             // Stable full snapshots recover old cursors, equal timestamps, restores and LAN imports.
             var received = 0

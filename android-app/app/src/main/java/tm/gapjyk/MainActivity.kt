@@ -797,11 +797,15 @@ fun SyncModesCard(repo: Repo, syncMsg: String?, doSync: () -> Unit) {
     var wifi by remember { mutableStateOf(repo.wifiOn) }
     var hot by remember { mutableStateOf(repo.hotspotOn) }
     var logged by remember { mutableStateOf(CloudSync.loggedIn(repo)) }
+    var signupMode by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf(CloudSync.email(repo) ?: "") }
     var pass by remember { mutableStateOf("") }
+    var famJoinCode by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
+    var okMsg by remember { mutableStateOf<String?>(null) }
     val cloudLast = remember(syncMsg, busy) { repo.db.setting("cloud_last")?.toLongOrNull() }
+    val shownJoinCode = remember(syncMsg, busy) { CloudSync.joinCode(repo) }
 
     WhiteCard {
         Text("Sinhron usullary", fontWeight = FontWeight.Bold)
@@ -813,25 +817,58 @@ fun SyncModesCard(repo: Repo, syncMsg: String?, doSync: () -> Unit) {
         }
         if (cloud) {
             if (!logged) {
-                OutlinedTextField(email, { email = it }, label = { Text("E-poçta (web Gapjyk hasaby)") }, singleLine = true,
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !signupMode, onClick = { signupMode = false; msg = null; okMsg = null }, label = { Text("Girmek") })
+                    FilterChip(selected = signupMode, onClick = { signupMode = true; msg = null; okMsg = null }, label = { Text("Hasap açmak") })
+                }
+                OutlinedTextField(email, { email = it }, label = { Text("E-poçta (bulut hasaby)") }, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(pass, { pass = it }, label = { Text("Parol") }, singleLine = true,
+                OutlinedTextField(pass, { pass = it }, label = { Text("Parol (azyndan 6 nyşan)") }, singleLine = true,
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
-                Button(enabled = !busy && email.isNotBlank() && pass.isNotBlank(), onClick = {
-                    busy = true; msg = null
+                Button(enabled = !busy && email.isNotBlank() && pass.length >= 6, onClick = {
+                    busy = true; msg = null; okMsg = null
                     scope.launch {
-                        val e = withContext(Dispatchers.IO) { CloudSync.login(repo, email, pass) }
-                        busy = false
-                        if (e == null) { logged = true; pass = ""; doSync() } else msg = e
+                        if (signupMode) {
+                            val (e, confirmNeeded) = withContext(Dispatchers.IO) { CloudSync.signup(repo, email, pass) }
+                            busy = false
+                            if (e != null) msg = e
+                            else if (confirmNeeded) {
+                                okMsg = "E-poçtaňyza tassyklaýjy hat iberildi. Tassyklap, soň «Girmek» bilen giriň."
+                                signupMode = false
+                            } else {
+                                logged = true; pass = ""; doSync()
+                            }
+                        } else {
+                            val e = withContext(Dispatchers.IO) { CloudSync.login(repo, email, pass) }
+                            busy = false
+                            if (e == null) { logged = true; pass = ""; doSync() } else msg = e
+                        }
                     }
-                }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) { Text(if (busy) "Girýär..." else "Bulut hasabyna gir") }
+                }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Text(if (busy) "Garaşyň..." else if (signupMode) "Bulut hasabyny aç" else "Bulut hasabyna gir")
+                }
             } else {
                 Text("Hasap: $email", fontSize = 13.sp)
+                shownJoinCode?.let { Text("Maşgala kody: $it", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = DarkGreen) }
                 Text("Soňky bulut sinhrony: " + (cloudLast?.let { dateTimeFmt.format(Date(it)) } ?: "ýok"), fontSize = 12.sp, color = Muted)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(famJoinCode, { v -> famJoinCode = v.filter { it.isDigit() }.take(6) },
+                        label = { Text("Başga maşgala kody (6 san)") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
+                    TextButton(enabled = !busy && famJoinCode.length == 6, onClick = {
+                        busy = true; msg = null; okMsg = null
+                        scope.launch {
+                            val e = withContext(Dispatchers.IO) { CloudSync.joinFamily(repo, famJoinCode, repo.member) }
+                            busy = false
+                            if (e == null) { famJoinCode = ""; okMsg = "Maşgala goşuldy"; doSync() } else msg = e
+                        }
+                    }) { Text("Goşul") }
+                }
                 TextButton(onClick = { CloudSync.logout(repo); logged = false }) { Text("Hasapdan çyk") }
             }
             msg?.let { Text(it, color = ExpenseC, fontSize = 13.sp) }
+            okMsg?.let { Text(it, color = IncomeC, fontSize = 13.sp) }
         }
 
         ModeRow("📶 Router Wi-Fi", if (repo.role == "server") "Bu telefon öý Wi-Fi-da serwer" else "A telefonyň IP salgysy bilen", wifi) {

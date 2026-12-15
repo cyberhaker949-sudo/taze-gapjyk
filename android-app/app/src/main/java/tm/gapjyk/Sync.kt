@@ -112,9 +112,14 @@ class Repo(ctx: Context, val db: Db = Db.get(ctx)) {
     }
 }
 
-/** A telefonda işleýän ýerli HTTP serwer. Diňe Wi-Fi IP salgysyna baglanýar. */
+/** A telefonda işleýän ýerli HTTP serwer. Wi-Fi we hotspot ulgamynda diňleýär. */
 class GapjykServer(host: String, port: Int, private val repo: Repo) : NanoHTTPD(host, port) {
     override fun serve(session: IHTTPSession): Response {
+        if (session.method == Method.OPTIONS) {
+            return newFixedLengthResponse(Response.Status.NO_CONTENT, "text/plain", "").apply {
+                addCorsHeaders(this)
+            }
+        }
         return try {
             when {
                 session.uri == "/ping" -> json(JSONObject().put("ok", true).put("app", "gapjyk"))
@@ -156,8 +161,14 @@ class GapjykServer(host: String, port: Int, private val repo: Repo) : NanoHTTPD(
         }
     }
 
+    private fun addCorsHeaders(res: Response) {
+        res.addHeader("Access-Control-Allow-Origin", "*")
+        res.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        res.addHeader("Access-Control-Allow-Headers", "Content-Type, X-Gapjyk-Token")
+    }
+
     private fun json(o: JSONObject, s: Response.Status = Response.Status.OK): Response =
-        newFixedLengthResponse(s, "application/json; charset=utf-8", o.toString())
+        newFixedLengthResponse(s, "application/json; charset=utf-8", o.toString()).also { addCorsHeaders(it) }
 }
 
 /** B telefonyň serwer bilen sinhronlaşmagy. */
@@ -190,17 +201,19 @@ object SyncClient {
         val since = 0L
         val body = JSONObject().put("since", since).put("changes", JSONArray().apply { pending.forEach { put(it.toJson()) } })
             .put("cat", JSONArray().apply { repo.db.allCategories().forEach { put(it.toJson()) } })
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://${SyncRules.normalize(addr)}/sync")
-            val conn = ((wifiNetwork(repo.appCtx)?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
+            conn = ((wifiNetwork(repo.appCtx)?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
                 requestMethod = "POST"; connectTimeout = 2500; readTimeout = 8000; doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("X-Gapjyk-Token", sha256("gapjyk:${repo.pairCode}"))
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            if (conn.responseCode == 401) return Result.Fail("Jübütleme kody nädogry")
-            if (conn.responseCode != 200) return Result.Fail("Serwer ýalňyşlygy: ${conn.responseCode}")
-            val res = try { JSONObject(conn.inputStream.bufferedReader().use { it.readText() }) } finally { conn.disconnect() }
+            val code = conn.responseCode
+            if (code == 401) return Result.Fail("Jübütleme kody nädogry")
+            if (code != 200) return Result.Fail("Serwer ýalňyşlygy: $code")
+            val res = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             res.optJSONArray("cat")?.let { cats ->
                 for (i in 0 until cats.length()) repo.db.mergeCategory(Cat.fromJson(cats.getJSONObject(i)))
             }
@@ -210,7 +223,6 @@ object SyncClient {
             val changes = res.getJSONArray("changes")
             for (i in 0 until changes.length()) {
                 val t = Tx.fromJson(changes.getJSONObject(i))
-                val local = repo.db.find(t.id)
                 // Serwer esasy nusga: ýerde sinhronlanmadyk has täze üýtgeşme bolmasa, serweriňki ýazylýar.
                 synchronized(repo) {
                     val current = repo.db.find(t.id)
@@ -226,31 +238,64 @@ object SyncClient {
             Result.Ok(changes.length(), accepted.length())
         } catch (e: Exception) {
             Result.Fail("Serwere birigip bolmady (${e.javaClass.simpleName})")
+        } finally {
+            conn?.disconnect()
         }
     }
 
 }
 
-/** Telefonyň Wi-Fi ulgamyndaky IPv4 salgysy (mysal: 192.168.1.20). */
+private fun isPrivateLanIpv4(ip: String): Boolean =
+    ip.startsWith("192.168.") || ip.startsWith("10.") ||
+        (ip.startsWith("172.") && ip.split(".").getOrNull(1)?.toIntOrNull()?.let { it in 16..31 } == true)
+
+private fun isCellularOrTunnel(name: String): Boolean {
+    val n = name.lowercase()
+    return n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp") ||
+        n.startsWith("wwan") || n.startsWith("tun") || n.startsWith("ppp") ||
+        n.startsWith("dummy") || n.startsWith("v4-")
+}
+
+private fun ifacePriority(name: String): Int {
+    val n = name.lowercase()
+    return when {
+        n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") -> 0
+        n.startsWith("wlan") -> 1
+        n.startsWith("eth") -> 2
+        else -> 3
+    }
+}
+
+/** Telefonyň Wi-Fi ýa-da Hotspot ulgamyndaky IPv4 salgysy (mysal: 192.168.43.1 ýa-da 192.168.1.20). */
 fun localIp(): String? = try {
-    NetworkInterface.getNetworkInterfaces().toList()
-        .filter { it.isUp && !it.isLoopback }
-        .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
+    val addrs = NetworkInterface.getNetworkInterfaces().toList()
+        .filter { it.isUp && !it.isLoopback && !isCellularOrTunnel(it.name) }
+        .sortedBy { ifacePriority(it.name) }
         .flatMap { it.inetAddresses.toList() }
         .filterIsInstance<Inet4Address>()
         .mapNotNull { it.hostAddress }
-        .firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
+        .filter { isPrivateLanIpv4(it) }
+    addrs.firstOrNull { it.startsWith("192.168.") } ?: addrs.firstOrNull()
 } catch (e: Exception) { null }
 
-/** Birikilen Wi-Fi ulgamynyň şlýuzy — hotspot ulanylanda bu hotspot açan telefonyň salgysy. */
+/** Birikilen Wi-Fi ulgamynyň şlýuzy — hotspot we internetsiz routerlerde işleýär. */
 @Suppress("DEPRECATION")
 fun gatewayIp(ctx: Context): String? = try {
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-    val routeGateway = wifiNetwork(ctx)?.let { network -> cm.getLinkProperties(network)?.routes
-        ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress }
+    val lp = wifiNetwork(ctx)?.let { cm.getLinkProperties(it) }
+    val dhcpServer = if (android.os.Build.VERSION.SDK_INT >= 30) lp?.dhcpServerAddress?.hostAddress else null
+    val defaultRouteGw = lp?.routes?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+    val anyRouteGw = lp?.routes?.firstOrNull {
+        it.gateway is Inet4Address && it.gateway?.isAnyLocalAddress == false
+    }?.gateway?.hostAddress
     val wm = ctx.getSystemService(android.net.wifi.WifiManager::class.java)
     val g = wm?.dhcpInfo?.gateway ?: 0
-    routeGateway ?: if (g == 0) null else "${g and 0xff}.${g shr 8 and 0xff}.${g shr 16 and 0xff}.${g shr 24 and 0xff}"
+    val s = wm?.dhcpInfo?.serverAddress ?: 0
+    fun intToIp(v: Int): String? = if (v == 0) null else "${v and 0xff}.${v shr 8 and 0xff}.${v shr 16 and 0xff}.${v shr 24 and 0xff}"
+    val wifiSubnetGw = lp?.linkAddresses?.mapNotNull { it.address as? Inet4Address }?.firstOrNull()?.hostAddress
+        ?.let { ip -> if (ip.startsWith("192.168.")) ip.substringBeforeLast('.') + ".1" else null }
+    listOfNotNull(defaultRouteGw, dhcpServer, anyRouteGw, intToIp(g), intToIp(s), wifiSubnetGw)
+        .firstOrNull { it != "0.0.0.0" && isPrivateLanIpv4(it) }
 } catch (e: Exception) { null }
 
 fun wifiNetwork(ctx: Context): android.net.Network? = try {

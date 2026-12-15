@@ -1,259 +1,968 @@
-// Lovable Cloud bilen işleýän maglumat gatlagy: sessiýa, maşgala we ähli tablisalar.
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Session } from "@supabase/supabase-js";
-import { supabase } from "@/integrations/supabase/client";
-import type { Budget, Cat, Debt, Family, Member, ShoppingItem, Tx, TxType } from "@/lib/finance";
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from "firebase/auth";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+  writeBatch,
+  type Timestamp,
+} from "firebase/firestore";
+import {
+  EXPENSE_CATS,
+  INCOME_CATS,
+  type Budget,
+  type Cat,
+  type Debt,
+  type Family,
+  type Member,
+  type ShoppingItem,
+  type Tx,
+  type TxType,
+} from "@/lib/finance";
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  safeCategoryId,
+  setDriveAccessToken,
+  testConnection,
+} from "@/lib/firebase";
 
 // ---------- Sessiýa ----------
-export function useSession() {
-  const [session, setSession] = useState<Session | null | undefined>(undefined);
+export function useSession(): { authReady: boolean; user: User | null } {
+  const [state, setState] = useState<{ authReady: boolean; user: User | null }>({
+    authReady: false,
+    user: null,
+  });
+
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => sub.subscription.unsubscribe();
+    void testConnection();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      if (!user) setDriveAccessToken(null);
+      setState({ authReady: true, user });
+    });
+    return unsub;
   }, []);
-  return session;
+
+  return state;
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const cred = await signInWithPopup(auth, googleProvider);
+  const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+  if (oauthCred?.accessToken) {
+    setDriveAccessToken(oauthCred.accessToken);
+  }
+  return cred.user;
+}
+
+export async function signOutCloud(): Promise<void> {
+  setDriveAccessToken(null);
+  await signOut(auth);
+}
+
+function tsToIso(val: unknown): string {
+  if (
+    val &&
+    typeof val === "object" &&
+    "toDate" in val &&
+    typeof (val as Timestamp).toDate === "function"
+  ) {
+    return (val as Timestamp).toDate().toISOString();
+  }
+  if (typeof val === "string") return val;
+  if (typeof val === "number") return new Date(val).toISOString();
+  return new Date().toISOString();
 }
 
 // ---------- Maşgala ----------
-interface FamilyState { family: Family; members: Member[]; me: Member }
-
-export function useFamily(userId: string | undefined) {
-  return useQuery({
-    queryKey: ["family", userId],
-    enabled: !!userId,
-    queryFn: async (): Promise<FamilyState | null> => {
-      if (!userId) return null;
-      const { data: mine, error } = await supabase
-        .from("family_members").select("id, family_id, display_name").eq("user_id", userId).maybeSingle();
-      if (error) throw error;
-      if (!mine) return null;
-      const [{ data: fam, error: e2 }, { data: mems, error: e3 }] = await Promise.all([
-        supabase.from("families").select("id, name, join_code").eq("id", mine.family_id).single(),
-        supabase.from("family_members").select("id, user_id, display_name").eq("family_id", mine.family_id).order("created_at"),
-      ]);
-      if (e2) throw e2;
-      if (e3) throw e3;
-      return {
-        family: { id: fam.id, name: fam.name, joinCode: fam.join_code },
-        members: (mems ?? []).map((m) => ({ id: m.id, userId: m.user_id, name: m.display_name })),
-        me: { id: mine.id, userId: userId, name: mine.display_name },
-      };
-    },
-  });
+export interface FamilyState {
+  family: Family;
+  members: Member[];
+  me: Member;
 }
 
-export async function createFamily(name: string, displayName: string) {
-  const { error } = await supabase.rpc("create_family", { _name: name, _display_name: displayName });
-  if (error) throw error;
-}
+export function useFamily(userId: string | undefined, authReady: boolean) {
+  const [data, setData] = useState<FamilyState | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<Error | null>(null);
 
-export async function joinFamily(code: string, displayName: string) {
-  const { error } = await supabase.rpc("join_family", { _code: code, _display_name: displayName });
-  if (error) throw new Error(error.message.includes("bad_code") ? "bad_code" : error.message);
-}
-
-// ---------- Gözgözellik (realtime) ----------
-export function useRealtime(familyId: string | undefined) {
-  const qc = useQueryClient();
   useEffect(() => {
-    if (!familyId) return;
-    const channel = supabase
-      .channel(`family-${familyId}-${crypto.randomUUID()}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "transactions", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["tx", familyId] }))
-      .on("postgres_changes", { event: "*", schema: "public", table: "budgets", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["budgets", familyId] }))
-      .on("postgres_changes", { event: "*", schema: "public", table: "debts", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["debts", familyId] }))
-      .on("postgres_changes", { event: "*", schema: "public", table: "shopping_items", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["shopping", familyId] }))
-      .on("postgres_changes", { event: "*", schema: "public", table: "family_members", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["family"] }))
-      .on("postgres_changes", { event: "*", schema: "public", table: "categories", filter: `family_id=eq.${familyId}` },
-        () => qc.invalidateQueries({ queryKey: ["categories", familyId] }))
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [familyId, qc]);
+    if (!authReady || !userId) {
+      setData(null);
+      setIsLoading(false);
+      return;
+    }
+
+    setIsLoading(true);
+    setError(null);
+    let unsubMembers: (() => void) | null = null;
+
+    const userPath = `users/${userId}`;
+    const unsubUser = onSnapshot(
+      doc(db, "users", userId),
+      async (userSnap) => {
+        if (!userSnap.exists()) {
+          unsubMembers?.();
+          unsubMembers = null;
+          setData(null);
+          setIsLoading(false);
+          return;
+        }
+        const userDoc = userSnap.data();
+        const familyId = String(userDoc["familyId"] ?? "");
+        const displayName = String(userDoc["displayName"] ?? "Agza");
+        if (!familyId) {
+          setData(null);
+          setIsLoading(false);
+          return;
+        }
+
+        try {
+          const famPath = `families/${familyId}`;
+          const famSnap = await getDoc(doc(db, "families", familyId));
+          if (!famSnap.exists()) {
+            setData(null);
+            setIsLoading(false);
+            return;
+          }
+          const famData = famSnap.data();
+          const family: Family = {
+            id: familyId,
+            name: String(famData["name"] ?? "Maşgala"),
+            joinCode: String(famData["joinCode"] ?? "000000"),
+          };
+
+          unsubMembers?.();
+          const memPath = `families/${familyId}/members`;
+          unsubMembers = onSnapshot(
+            query(collection(db, "families", familyId, "members"), limit(50)),
+            (memSnap) => {
+              const members: Member[] = memSnap.docs.map((d) => {
+                const m = d.data();
+                return {
+                  id: d.id,
+                  userId: String(m["userId"] ?? d.id),
+                  name: String(m["displayName"] ?? "Agza"),
+                };
+              });
+              const me = members.find((m) => m.userId === userId) ?? {
+                id: userId,
+                userId,
+                name: displayName,
+              };
+              setData({ family, members, me });
+              setIsLoading(false);
+            },
+            (err) => {
+              try {
+                handleFirestoreError(err, OperationType.LIST, memPath);
+              } catch (e) {
+                setError(e instanceof Error ? e : new Error(String(e)));
+                setIsLoading(false);
+              }
+            },
+          );
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.GET, `families/${familyId}`);
+          } catch (e) {
+            setError(e instanceof Error ? e : new Error(String(e)));
+            setIsLoading(false);
+          }
+        }
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.GET, userPath);
+        } catch (e) {
+          setError(e instanceof Error ? e : new Error(String(e)));
+          setIsLoading(false);
+        }
+      },
+    );
+
+    return () => {
+      unsubUser();
+      unsubMembers?.();
+    };
+  }, [userId, authReady]);
+
+  return { data, isLoading, error };
+}
+
+export async function createFamily(name: string, displayName: string): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("not_authenticated");
+
+  const familyId = crypto.randomUUID();
+  let code = "";
+  for (let i = 0; i < 6; i++) {
+    const candidate = String(Math.floor(100000 + Math.random() * 900000));
+    try {
+      const existing = await getDoc(doc(db, "joinCodes", candidate));
+      if (!existing.exists()) {
+        code = candidate;
+        break;
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `joinCodes/${candidate}`);
+    }
+  }
+  if (!code) code = String(Math.floor(100000 + Math.random() * 900000));
+
+  const cleanFamily = name.trim().slice(0, 80);
+  const cleanMember = displayName.trim().slice(0, 60);
+  const nowMs = Date.now();
+
+  const coreBatch = writeBatch(db);
+  coreBatch.set(doc(db, "families", familyId), {
+    id: familyId,
+    name: cleanFamily,
+    joinCode: code,
+    createdBy: user.uid,
+    createdAt: serverTimestamp(),
+  });
+  coreBatch.set(doc(db, "families", familyId, "members", user.uid), {
+    id: user.uid,
+    userId: user.uid,
+    displayName: cleanMember,
+    joinCode: code,
+    createdAt: serverTimestamp(),
+  });
+  coreBatch.set(doc(db, "joinCodes", code), {
+    code,
+    familyId,
+    familyName: cleanFamily,
+    createdBy: user.uid,
+    createdAt: serverTimestamp(),
+  });
+  coreBatch.set(doc(db, "users", user.uid), {
+    userId: user.uid,
+    familyId,
+    displayName: cleanMember,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await coreBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `families/${familyId}`);
+  }
+
+  const catBatch = writeBatch(db);
+  for (const catName of INCOME_CATS) {
+    const cid = safeCategoryId("income", catName);
+    catBatch.set(doc(db, "families", familyId, "categories", cid), {
+      id: cid,
+      kind: "income",
+      name: catName,
+      deleted: false,
+      createdAt: serverTimestamp(),
+      updatedAtMs: nowMs,
+      serverUpdatedAt: serverTimestamp(),
+    });
+  }
+  for (const catName of EXPENSE_CATS) {
+    const cid = safeCategoryId("expense", catName);
+    catBatch.set(doc(db, "families", familyId, "categories", cid), {
+      id: cid,
+      kind: "expense",
+      name: catName,
+      deleted: false,
+      createdAt: serverTimestamp(),
+      updatedAtMs: nowMs,
+      serverUpdatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await catBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `families/${familyId}/categories`);
+  }
+
+  return familyId;
+}
+
+export async function joinFamily(code: string, displayName: string): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("not_authenticated");
+
+  const cleanCode = code.trim();
+  let codeSnap;
+  try {
+    codeSnap = await getDoc(doc(db, "joinCodes", cleanCode));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `joinCodes/${cleanCode}`);
+  }
+  if (!codeSnap.exists()) throw new Error("bad_code");
+
+  const familyId = String(codeSnap.data()["familyId"] ?? "");
+  if (!familyId) throw new Error("bad_code");
+
+  const cleanMember = displayName.trim().slice(0, 60);
+  const batch = writeBatch(db);
+  batch.set(doc(db, "families", familyId, "members", user.uid), {
+    id: user.uid,
+    userId: user.uid,
+    displayName: cleanMember,
+    joinCode: cleanCode,
+    createdAt: serverTimestamp(),
+  });
+  batch.set(doc(db, "users", user.uid), {
+    userId: user.uid,
+    familyId,
+    displayName: cleanMember,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return familyId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `families/${familyId}/members/${user.uid}`);
+  }
 }
 
 // ---------- Amallar ----------
 export function useTx(familyId: string | undefined) {
-  return useQuery({
-    queryKey: ["tx", familyId],
-    enabled: !!familyId,
-    queryFn: async (): Promise<Tx[]> => {
-      if (!familyId) return [];
-      const rows: Tx[] = [];
-      for (let offset = 0; ; offset += 1000) {
-        const { data, error } = await supabase.from("transactions").select("*")
-          .eq("family_id", familyId).eq("deleted", false)
-          .order("date", { ascending: false }).order("id").range(offset, offset + 999);
-        if (error) throw error;
-        rows.push(...(data ?? []).map((r) => ({
-          id: r.id, type: r.type as TxType, amount: r.amount, category: r.category,
-          note: r.note, date: r.date, member: r.member_name, updatedAt: r.updated_at, deleted: r.deleted,
-        })));
-        if (!data || data.length < 1000) return rows;
-      }
-    },
-  });
+  const [data, setData] = useState<Tx[]>([]);
+  useEffect(() => {
+    if (!familyId) {
+      setData([]);
+      return;
+    }
+    const path = `families/${familyId}/transactions`;
+    const q = query(
+      collection(db, "families", familyId, "transactions"),
+      orderBy("date", "desc"),
+      limit(1000),
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const rows: Tx[] = [];
+        for (const d of snap.docs) {
+          const r = d.data();
+          if (r["deleted"] === true) continue;
+          rows.push({
+            id: d.id,
+            type: r["type"] as TxType,
+            amount: Number(r["amount"] ?? 0),
+            category: String(r["category"] ?? ""),
+            note: String(r["note"] ?? ""),
+            date: String(r["date"] ?? new Date().toISOString()),
+            member: String(r["memberName"] ?? "Agza"),
+            updatedAt: new Date(Number(r["updatedAtMs"] ?? Date.now())).toISOString(),
+            deleted: Boolean(r["deleted"]),
+          });
+        }
+        setData(rows);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+  }, [familyId]);
+  return { data };
 }
 
-export async function addTx(familyId: string, userId: string, member: string,
-  t: { type: TxType; amount: number; category: string; note: string; date: string }) {
-  const { error } = await supabase.from("transactions").insert({
-    family_id: familyId, user_id: userId, member_name: member,
-    type: t.type, amount: t.amount, category: t.category, note: t.note, date: t.date,
-  });
-  if (error) throw error;
+export async function addTx(
+  familyId: string,
+  userId: string,
+  member: string,
+  t: {
+    id?: string;
+    type: TxType;
+    amount: number;
+    category: string;
+    note: string;
+    date: string;
+    updatedAtMs?: number;
+    deleted?: boolean;
+  },
+): Promise<void> {
+  const id = t.id ?? crypto.randomUUID();
+  const path = `families/${familyId}/transactions/${id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, "families", familyId, "transactions", id), {
+      id,
+      userId,
+      memberName: member.trim().slice(0, 60) || "Agza",
+      type: t.type,
+      amount: Math.round(t.amount),
+      category: t.category.trim().slice(0, 80),
+      note: t.note.trim().slice(0, 300),
+      date: t.date.slice(0, 40),
+      updatedAtMs: t.updatedAtMs ?? Date.now(),
+      serverUpdatedAt: serverTimestamp(),
+      deleted: t.deleted ?? false,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
-export async function updateTx(id: string, t: { type: TxType; amount: number; category: string; note: string; date: string }) {
-  const { error } = await supabase.from("transactions")
-    .update({ ...t, updated_at: new Date().toISOString() }).eq("id", id);
-  if (error) throw error;
+export async function updateTx(
+  familyId: string,
+  id: string,
+  t: { type: TxType; amount: number; category: string; note: string; date: string },
+): Promise<void> {
+  const path = `families/${familyId}/transactions/${id}`;
+  try {
+    await updateDoc(doc(db, "families", familyId, "transactions", id), {
+      type: t.type,
+      amount: Math.round(t.amount),
+      category: t.category.trim().slice(0, 80),
+      note: t.note.trim().slice(0, 300),
+      date: t.date.slice(0, 40),
+      updatedAtMs: Date.now(),
+      serverUpdatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
-export async function deleteTx(id: string) {
-  const { error } = await supabase.from("transactions")
-    .update({ deleted: true, updated_at: new Date().toISOString() }).eq("id", id);
-  if (error) throw error;
+export async function deleteTx(familyId: string, id: string): Promise<void> {
+  const path = `families/${familyId}/transactions/${id}`;
+  try {
+    await updateDoc(doc(db, "families", familyId, "transactions", id), {
+      deleted: true,
+      updatedAtMs: Date.now(),
+      serverUpdatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
 // ---------- Býujet ----------
 export function useBudgets(familyId: string | undefined) {
-  return useQuery({
-    queryKey: ["budgets", familyId],
-    enabled: !!familyId,
-    queryFn: async (): Promise<Budget[]> => {
-      if (!familyId) return [];
-      const { data, error } = await supabase.from("budgets").select("*").eq("family_id", familyId);
-      if (error) throw error;
-      return (data ?? []).map((r) => ({ id: r.id, category: r.category, monthlyLimit: r.monthly_limit }));
-    },
-  });
+  const [data, setData] = useState<Budget[]>([]);
+  useEffect(() => {
+    if (!familyId) {
+      setData([]);
+      return;
+    }
+    const path = `families/${familyId}/budgets`;
+    const q = query(collection(db, "families", familyId, "budgets"), limit(100));
+    return onSnapshot(
+      q,
+      (snap) => {
+        setData(
+          snap.docs.map((d) => {
+            const r = d.data();
+            return {
+              id: d.id,
+              category: String(r["category"] ?? ""),
+              monthlyLimit: Number(r["monthlyLimit"] ?? 0),
+            };
+          }),
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+  }, [familyId]);
+  return { data };
 }
 
-export async function setBudget(familyId: string, category: string, monthlyLimit: number) {
-  const { error } = await supabase.from("budgets")
-    .upsert({ family_id: familyId, category, monthly_limit: monthlyLimit }, { onConflict: "family_id,category" });
-  if (error) throw error;
+export async function setBudget(
+  familyId: string,
+  category: string,
+  monthlyLimit: number,
+): Promise<void> {
+  const id = safeCategoryId("expense", category);
+  const path = `families/${familyId}/budgets/${id}`;
+  try {
+    const ref = doc(db, "families", familyId, "budgets", id);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        monthlyLimit: Math.round(monthlyLimit),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        id,
+        category: category.trim().slice(0, 80),
+        monthlyLimit: Math.round(monthlyLimit),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
-export async function removeBudget(id: string) {
-  const { error } = await supabase.from("budgets").delete().eq("id", id);
-  if (error) throw error;
+export async function removeBudget(familyId: string, id: string): Promise<void> {
+  const path = `families/${familyId}/budgets/${id}`;
+  try {
+    await deleteDoc(doc(db, "families", familyId, "budgets", id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
 }
 
 // ---------- Karz-daňys ----------
 export function useDebts(familyId: string | undefined) {
-  return useQuery({
-    queryKey: ["debts", familyId],
-    enabled: !!familyId,
-    queryFn: async (): Promise<Debt[]> => {
-      if (!familyId) return [];
-      const { data, error } = await supabase.from("debts").select("*").eq("family_id", familyId)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data ?? []).map((r) => ({
-        id: r.id, direction: r.direction as Debt["direction"], person: r.person, amount: r.amount,
-        note: r.note, member: r.member_name, settled: r.settled, createdAt: r.created_at,
-      }));
-    },
-  });
+  const [data, setData] = useState<Debt[]>([]);
+  useEffect(() => {
+    if (!familyId) {
+      setData([]);
+      return;
+    }
+    const path = `families/${familyId}/debts`;
+    const q = query(
+      collection(db, "families", familyId, "debts"),
+      orderBy("createdAt", "desc"),
+      limit(500),
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        setData(
+          snap.docs.map((d) => {
+            const r = d.data();
+            return {
+              id: d.id,
+              direction: r["direction"] as Debt["direction"],
+              person: String(r["person"] ?? ""),
+              amount: Number(r["amount"] ?? 0),
+              note: String(r["note"] ?? ""),
+              member: String(r["memberName"] ?? "Agza"),
+              settled: Boolean(r["settled"]),
+              createdAt: tsToIso(r["createdAt"]),
+            };
+          }),
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+  }, [familyId]);
+  return { data };
 }
 
-export async function addDebt(familyId: string, userId: string, member: string,
-  d: { direction: Debt["direction"]; person: string; amount: number; note: string }) {
-  const { error } = await supabase.from("debts").insert({
-    family_id: familyId, user_id: userId, member_name: member,
-    direction: d.direction, person: d.person, amount: d.amount, note: d.note,
-  });
-  if (error) throw error;
+export async function addDebt(
+  familyId: string,
+  userId: string,
+  member: string,
+  d: { direction: Debt["direction"]; person: string; amount: number; note: string },
+): Promise<void> {
+  const id = crypto.randomUUID();
+  const path = `families/${familyId}/debts/${id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, "families", familyId, "debts", id), {
+      id,
+      userId,
+      memberName: member.trim().slice(0, 60) || "Agza",
+      direction: d.direction,
+      person: d.person.trim().slice(0, 80),
+      amount: Math.round(d.amount),
+      note: d.note.trim().slice(0, 300),
+      settled: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
-export async function settleDebt(id: string, settled: boolean) {
-  const { error } = await supabase.from("debts").update({ settled }).eq("id", id);
-  if (error) throw error;
+export async function settleDebt(familyId: string, id: string, settled: boolean): Promise<void> {
+  const path = `families/${familyId}/debts/${id}`;
+  try {
+    await updateDoc(doc(db, "families", familyId, "debts", id), {
+      settled,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
-export async function deleteDebt(id: string) {
-  const { error } = await supabase.from("debts").delete().eq("id", id);
-  if (error) throw error;
+export async function deleteDebt(familyId: string, id: string): Promise<void> {
+  const path = `families/${familyId}/debts/${id}`;
+  try {
+    await deleteDoc(doc(db, "families", familyId, "debts", id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
 }
 
 // ---------- Söwda sanawy ----------
 export function useShopping(familyId: string | undefined) {
-  return useQuery({
-    queryKey: ["shopping", familyId],
-    enabled: !!familyId,
-    queryFn: async (): Promise<ShoppingItem[]> => {
-      if (!familyId) return [];
-      const { data, error } = await supabase.from("shopping_items").select("*").eq("family_id", familyId)
-        .order("bought").order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data ?? []).map((r) => ({
-        id: r.id, name: r.name, note: r.note, member: r.member_name,
-        bought: r.bought, createdAt: r.created_at, boughtAt: r.bought_at,
-      }));
-    },
-  });
+  const [data, setData] = useState<ShoppingItem[]>([]);
+  useEffect(() => {
+    if (!familyId) {
+      setData([]);
+      return;
+    }
+    const path = `families/${familyId}/shopping_items`;
+    const q = query(
+      collection(db, "families", familyId, "shopping_items"),
+      orderBy("createdAt", "desc"),
+      limit(500),
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs.map((d) => {
+          const r = d.data();
+          return {
+            id: d.id,
+            name: String(r["name"] ?? ""),
+            note: String(r["note"] ?? ""),
+            member: String(r["memberName"] ?? "Agza"),
+            bought: Boolean(r["bought"]),
+            createdAt: tsToIso(r["createdAt"]),
+            boughtAt: typeof r["boughtAt"] === "string" ? r["boughtAt"] : null,
+          };
+        });
+        items.sort((a, b) => Number(a.bought) - Number(b.bought));
+        setData(items);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+  }, [familyId]);
+  return { data };
 }
 
-export async function addItem(familyId: string, userId: string, member: string, name: string, note: string) {
-  const { error } = await supabase.from("shopping_items").insert({
-    family_id: familyId, user_id: userId, member_name: member, name, note,
-  });
-  if (error) throw error;
+export async function addItem(
+  familyId: string,
+  userId: string,
+  member: string,
+  name: string,
+  note: string,
+): Promise<void> {
+  const id = crypto.randomUUID();
+  const path = `families/${familyId}/shopping_items/${id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, "families", familyId, "shopping_items", id), {
+      id,
+      userId,
+      memberName: member.trim().slice(0, 60) || "Agza",
+      name: name.trim().slice(0, 120),
+      note: note.trim().slice(0, 300),
+      bought: false,
+      createdAt: serverTimestamp(),
+      boughtAt: null,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
-export async function toggleItem(id: string, bought: boolean) {
-  const { error } = await supabase.from("shopping_items")
-    .update({ bought, bought_at: bought ? new Date().toISOString() : null }).eq("id", id);
-  if (error) throw error;
+export async function toggleItem(familyId: string, id: string, bought: boolean): Promise<void> {
+  const path = `families/${familyId}/shopping_items/${id}`;
+  try {
+    await updateDoc(doc(db, "families", familyId, "shopping_items", id), {
+      bought,
+      boughtAt: bought ? new Date().toISOString() : null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
-export async function deleteItem(id: string) {
-  const { error } = await supabase.from("shopping_items").delete().eq("id", id);
-  if (error) throw error;
+export async function deleteItem(familyId: string, id: string): Promise<void> {
+  const path = `families/${familyId}/shopping_items/${id}`;
+  try {
+    await deleteDoc(doc(db, "families", familyId, "shopping_items", id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
 }
 
-export async function clearBought(familyId: string) {
-  const { error } = await supabase.from("shopping_items").delete().eq("family_id", familyId).eq("bought", true);
-  if (error) throw error;
+export async function clearBought(familyId: string): Promise<void> {
+  const path = `families/${familyId}/shopping_items`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, "families", familyId, "shopping_items"), limit(500)),
+    );
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      if (d.data()["bought"] === true) batch.delete(d.ref);
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
 }
 
 // ---------- Kategoriýalar ----------
 export function useCategories(familyId: string | undefined) {
-  return useQuery({
-    queryKey: ["categories", familyId],
-    enabled: !!familyId,
-    refetchInterval: 15_000,
-    queryFn: async (): Promise<Cat[]> => {
-      if (!familyId) return [];
-      const { data, error } = await supabase.from("categories").select("*").eq("family_id", familyId)
-        .order("created_at").order("name");
-      if (error) throw error;
-      return (data ?? []).map((r) => ({
-        id: r.id, kind: r.kind as TxType, name: r.name, deleted: r.deleted, updatedAt: r.updated_at,
-      }));
-    },
-  });
+  const [data, setData] = useState<Cat[]>([]);
+  useEffect(() => {
+    if (!familyId) {
+      setData([]);
+      return;
+    }
+    const path = `families/${familyId}/categories`;
+    const q = query(collection(db, "families", familyId, "categories"), limit(200));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const rows: Cat[] = snap.docs.map((d) => {
+          const r = d.data();
+          return {
+            id: d.id,
+            kind: r["kind"] as TxType,
+            name: String(r["name"] ?? ""),
+            deleted: Boolean(r["deleted"]),
+            updatedAt: new Date(Number(r["updatedAtMs"] ?? 0)).toISOString(),
+          };
+        });
+        rows.sort((a, b) => a.name.localeCompare(b.name));
+        setData(rows);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+  }, [familyId]);
+  return { data };
 }
 
 /** Täze kategoriýa goşmak (öň pozulan bolsa, ony ýene dikeldýär). */
-export async function addCategory(familyId: string, kind: TxType, name: string) {
-  const { error } = await supabase.from("categories")
-    .upsert({ family_id: familyId, kind, name: name.trim(), deleted: false, updated_at: new Date().toISOString() },
-      { onConflict: "family_id,kind,name" });
-  if (error) throw error;
+export async function addCategory(
+  familyId: string,
+  kind: TxType,
+  name: string,
+  updatedAtMs = Date.now(),
+  deleted = false,
+): Promise<void> {
+  const cleanName = name.trim().slice(0, 80);
+  if (!cleanName) return;
+  const id = safeCategoryId(kind, cleanName);
+  const path = `families/${familyId}/categories/${id}`;
+  try {
+    const ref = doc(db, "families", familyId, "categories", id);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        deleted,
+        updatedAtMs,
+        serverUpdatedAt: serverTimestamp(),
+      });
+    } else {
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        id,
+        kind,
+        name: cleanName,
+        deleted,
+        createdAt: serverTimestamp(),
+        updatedAtMs,
+        serverUpdatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
 /** Kategoriýany pozmak: ýazgy pozulmaýar, diňe "pozulan" diýlip bellenilýär. */
-export async function removeCategory(id: string) {
-  const { error } = await supabase.from("categories")
-    .update({ deleted: true, updated_at: new Date().toISOString() }).eq("id", id);
-  if (error) throw error;
+export async function removeCategory(familyId: string, id: string): Promise<void> {
+  const path = `families/${familyId}/categories/${id}`;
+  try {
+    await updateDoc(doc(db, "families", familyId, "categories", id), {
+      deleted: true,
+      updatedAtMs: Date.now(),
+      serverUpdatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+// ---------- Ýerli / Faýl maglumatlaryny Bulut bilen birleşdirmek ----------
+export async function mergeSnapshotToCloud(
+  familyId: string,
+  userId: string,
+  memberName: string,
+  incomingTxs: Tx[],
+  incomingCats: Cat[],
+): Promise<{ sentTx: number; sentCats: number; cloudTxs: Tx[]; cloudCats: Cat[] }> {
+  const txSnap = await getDocs(
+    query(collection(db, "families", familyId, "transactions"), limit(1000)),
+  );
+  const existingTxMs = new Map<string, number>();
+  const cloudTxs: Tx[] = [];
+
+  for (const d of txSnap.docs) {
+    const r = d.data();
+    const updatedMs = Number(r["updatedAtMs"] ?? 0);
+    existingTxMs.set(d.id, updatedMs);
+    cloudTxs.push({
+      id: d.id,
+      type: r["type"] as TxType,
+      amount: Number(r["amount"] ?? 0),
+      category: String(r["category"] ?? ""),
+      note: String(r["note"] ?? ""),
+      date: String(r["date"] ?? new Date().toISOString()),
+      member: String(r["memberName"] ?? "Agza"),
+      updatedAt: new Date(updatedMs || Date.now()).toISOString(),
+      deleted: Boolean(r["deleted"]),
+    });
+  }
+
+  let sentTx = 0;
+  for (const t of incomingTxs) {
+    const safeId = /^[a-zA-Z0-9_-]{1,128}$/.test(t.id) ? t.id : crypto.randomUUID();
+    const incMs = Date.parse(t.updatedAt) || Date.now();
+    const curMs = existingTxMs.get(safeId);
+    if (curMs !== undefined && curMs >= incMs) continue;
+
+    if (curMs === undefined) {
+      await addTx(familyId, userId, t.member || memberName, {
+        id: safeId,
+        type: t.type,
+        amount: t.amount,
+        category: t.category,
+        note: t.note,
+        date: t.date,
+        updatedAtMs: incMs,
+        deleted: t.deleted,
+      });
+    } else {
+      await updateDoc(doc(db, "families", familyId, "transactions", safeId), {
+        type: t.type,
+        amount: Math.round(t.amount),
+        category: t.category.trim().slice(0, 80),
+        note: t.note.trim().slice(0, 300),
+        date: t.date.slice(0, 40),
+        memberName: (t.member || memberName).trim().slice(0, 60),
+        updatedAtMs: incMs,
+        serverUpdatedAt: serverTimestamp(),
+        deleted: t.deleted,
+      });
+    }
+    sentTx++;
+  }
+
+  const catSnap = await getDocs(
+    query(collection(db, "families", familyId, "categories"), limit(200)),
+  );
+  const existingCatMs = new Map<string, number>();
+  const cloudCats: Cat[] = [];
+
+  for (const d of catSnap.docs) {
+    const r = d.data();
+    const updatedMs = Number(r["updatedAtMs"] ?? 0);
+    existingCatMs.set(d.id, updatedMs);
+    cloudCats.push({
+      id: d.id,
+      kind: r["kind"] as TxType,
+      name: String(r["name"] ?? ""),
+      deleted: Boolean(r["deleted"]),
+      updatedAt: new Date(updatedMs || Date.now()).toISOString(),
+    });
+  }
+
+  let sentCats = 0;
+  for (const c of incomingCats) {
+    const cid = safeCategoryId(c.kind, c.name);
+    const incMs = Date.parse(c.updatedAt) || 0;
+    const curMs = existingCatMs.get(cid);
+    if (curMs !== undefined && curMs >= incMs) continue;
+    await addCategory(familyId, c.kind, c.name, incMs || Date.now(), c.deleted);
+    sentCats++;
+  }
+
+  return { sentTx, sentCats, cloudTxs, cloudCats };
+}
+
+export async function syncOfflineSnapshotWithCloud(
+  incomingTxs: Tx[],
+  incomingCats: Cat[],
+  fallbackMember: string,
+): Promise<
+  | {
+      ok: true;
+      familyName: string;
+      sentTx: number;
+      sentCats: number;
+      cloudTxs: Tx[];
+      cloudCats: Cat[];
+    }
+  | { ok: false; reason: "not_signed_in" | "no_family" | "error"; message: string }
+> {
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      ok: false,
+      reason: "not_signed_in",
+      message: "Bulut bilen sinhronlaşmak üçin ilki Google hasabyňyza giriň.",
+    };
+  }
+  try {
+    const userSnap = await getDoc(doc(db, "users", user.uid));
+    if (!userSnap.exists()) {
+      return {
+        ok: false,
+        reason: "no_family",
+        message:
+          "Bulut hasabynda heniz maşgala döredilmedik. «Bulut sahypasyny aç» basyp maşgala dörediň ýa-da goşulyň.",
+      };
+    }
+    const familyId = String(userSnap.data()["familyId"] ?? "");
+    const memberName = String(userSnap.data()["displayName"] ?? fallbackMember) || "Agza";
+    if (!familyId) {
+      return {
+        ok: false,
+        reason: "no_family",
+        message: "Bulut hasabynda heniz maşgala saýlanmadyk.",
+      };
+    }
+    const famSnap = await getDoc(doc(db, "families", familyId));
+    const familyName = famSnap.exists() ? String(famSnap.data()["name"] ?? "Maşgala") : "Maşgala";
+    const merged = await mergeSnapshotToCloud(
+      familyId,
+      user.uid,
+      memberName,
+      incomingTxs,
+      incomingCats,
+    );
+    return {
+      ok: true,
+      familyName,
+      sentTx: merged.sentTx,
+      sentCats: merged.sentCats,
+      cloudTxs: merged.cloudTxs,
+      cloudCats: merged.cloudCats,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "error",
+      message:
+        err instanceof Error
+          ? `Bulut sinhrony ýalňyşlygy: ${err.message}`
+          : "Bulut sinhrony başartmady.",
+    };
+  }
 }

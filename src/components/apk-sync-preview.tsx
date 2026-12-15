@@ -1,82 +1,443 @@
-import { useState } from "react";
-import { Cloud, Wifi, Smartphone, RefreshCw, FolderSync, Send, Download, Upload } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  Cloud,
+  Download,
+  FileJson,
+  FolderSync,
+  LogOut,
+  RefreshCw,
+  Send,
+  Smartphone,
+  Upload,
+  Wifi,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { GoogleSignInButton } from "@/components/google-sign-in-button";
+import { type DriveSyncFile } from "@/lib/drive-sync";
+import { type OfflineState } from "@/lib/offline-sync";
 
-const field = "mt-1 w-full rounded-lg border bg-card px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring";
+const field =
+  "mt-1 w-full rounded-xl border bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-ring";
 
-export function ApkSyncPreview() {
-  const [role, setRole] = useState<"server" | "client">("server");
-  const [cloud, setCloud] = useState(false);
-  const [wifi, setWifi] = useState(true);
-  const [hotspot, setHotspot] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [code, setCode] = useState("123456");
+type SyncSubTab = "drive" | "lan" | "file";
+
+export interface SyncPanelProps {
+  state: OfflineState;
+  onUpdateState: (updater: (prev: OfflineState) => OfflineState) => void;
+  onSyncNow: () => Promise<void>;
+  syncing: boolean;
+  syncStatus: { kind: "ok" | "err" | "info"; text: string } | null;
+  cloudUserEmail?: string | null;
+  onCloudSignOut?: () => Promise<void>;
+  onOpenCloudWorkspace?: () => void;
+  driveConnected: boolean;
+  driveFiles: DriveSyncFile[];
+  driveLoading: boolean;
+  driveNeedsReauth: boolean;
+  onDriveConnect: () => Promise<void>;
+  onDriveRefreshFiles: () => Promise<void>;
+  onDriveSyncStart: () => Promise<void>;
+  onDriveUploadStart: () => void;
+  onExportShare: () => Promise<void>;
+  onExportDownload: () => void;
+  onImportFile: (file: File) => Promise<void>;
+}
+
+function fmtTime(ms: number | string | null | undefined): string {
+  if (!ms) return "ýok";
+  const d = typeof ms === "number" ? new Date(ms) : new Date(ms);
+  if (Number.isNaN(d.getTime())) return "ýok";
+  return d.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function ApkSyncPreview({
+  state,
+  onUpdateState,
+  onSyncNow,
+  syncing,
+  syncStatus,
+  cloudUserEmail,
+  onCloudSignOut,
+  onOpenCloudWorkspace,
+  driveConnected,
+  driveFiles,
+  driveLoading,
+  driveNeedsReauth,
+  onDriveConnect,
+  onDriveRefreshFiles,
+  onDriveSyncStart,
+  onDriveUploadStart,
+  onExportShare,
+  onExportDownload,
+  onImportFile,
+}: SyncPanelProps) {
+  const [subTab, setSubTab] = useState<SyncSubTab>("drive");
   const [hidden, setHidden] = useState(false);
-  const [address, setAddress] = useState("");
-  const [pairCode, setPairCode] = useState("");
-  const [message, setMessage] = useState("");
-
-  const modes = [
-    { label: "Bulut (internet)", Icon: Cloud, checked: cloud, change: setCloud },
-    { label: "Router Wi-Fi", Icon: Wifi, checked: wifi, change: setWifi },
-    { label: "Hotspot", Icon: Smartphone, checked: hotspot, change: (on: boolean) => { setHotspot(on); if (on && role === "server") setRunning(true); } },
-  ];
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   return (
-    <section aria-label="Iki telefonyň birikmesi" className="space-y-4 border-y py-4">
-      <div>
-        <h2 className="flex items-center gap-2 font-bold"><RefreshCw className="h-5 w-5 text-primary" /> Iki telefonyň birikmesi</h2>
-        <p className="mt-1 text-xs text-muted-foreground">Diňe synag görnüşi — bu sahypa telefonlara birikmeýär we maglumat ibermeýär.</p>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <Button variant={role === "server" ? "default" : "outline"} aria-pressed={role === "server"} onClick={() => { setRole("server"); setMessage(""); }}>A — Serwer</Button>
-        <Button variant={role === "client" ? "default" : "outline"} aria-pressed={role === "client"} onClick={() => { setRole("client"); setMessage(""); }}>B — Birikýän</Button>
-      </div>
-      <div>
-        <h3 className="text-sm font-bold">Sinhron usullary</h3>
-        <div className="mt-2 divide-y">
-          {modes.map(({ label, Icon, checked, change }) => (
-            <label key={label} className="flex cursor-pointer items-center justify-between gap-3 py-3 text-sm font-semibold">
-              <span className="flex items-center gap-2"><Icon className="h-4 w-4 text-primary" />{label}</span>
-              <input type="checkbox" role="switch" aria-label={label} checked={checked} onChange={(e) => change(e.target.checked)} className="h-5 w-5 accent-primary" />
-            </label>
+    <section aria-label="Sinhronlaşdyrma" className="space-y-4">
+      <div className="rounded-2xl bg-card p-4 shadow-card space-y-4">
+        <div>
+          <h2 className="text-base font-bold">Enjamlar arasynda sinhron</h2>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Ýazgylar ilki şu enjamda saklanýar. Aşakdan bir usuly saýlap beýleki enjamlar bilen
+            deňleşdiriň.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1 rounded-xl bg-secondary p-1" role="tablist">
+          {(
+            [
+              ["drive", "Drive", Cloud],
+              ["lan", "Wi-Fi / Hotspot", Wifi],
+              ["file", "Faýl", FolderSync],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={subTab === id}
+              onClick={() => setSubTab(id)}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                subTab === id
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
           ))}
         </div>
-        {cloud && <p className="mb-3 text-xs text-muted-foreground">APK-da iki telefon hem şol bir maşgala degişli bulut hasabyna girmeli.</p>}
-        {hotspot && <p className="mb-3 text-xs text-muted-foreground">A telefonda hotspot açylýar, B telefon şol hotspota birikýär.</p>}
-        <Button className="w-full" onClick={() => setMessage("Synag: sinhronlaşma düwmesi basyldy. Hakyky maglumat alyş-çalşy APK-da ýerine ýetirilýär.")}><RefreshCw /> Häzir sinhronla</Button>
+
+        {subTab === "drive" && (
+          <div className="space-y-4">
+            <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 border-b pb-3 text-sm font-semibold">
+              <div>
+                <div>Google Drive bulut sinhrony</div>
+                <div className="text-xs font-normal text-muted-foreground">
+                  Soňky sinhron: {fmtTime(state.lastCloudSync)}
+                  {cloudUserEmail ? ` · ${cloudUserEmail}` : ""}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label="Google Drive bulut sinhrony"
+                checked={state.cloudOn}
+                onChange={(e) => onUpdateState((prev) => ({ ...prev, cloudOn: e.target.checked }))}
+                className="h-5 w-5 shrink-0 accent-primary"
+              />
+            </label>
+
+            {!driveConnected || driveNeedsReauth ? (
+              <div className="space-y-3">
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {driveNeedsReauth
+                    ? "Google Drive rugsat möhleti gutardy. Dowam etmek üçin täzeden birikdiriň."
+                    : "Sinhron faýlyny Drive-a ýükläň, beýleki enjamda okaň we sinhron geçenden soň awtomat pozdyryň."}
+                </p>
+                <GoogleSignInButton
+                  label="Google Drive bilen birik"
+                  disabled={driveLoading || syncing}
+                  onClick={() => void onDriveConnect()}
+                />
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-muted-foreground">
+                    Drive-daky sinhron faýllary
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    disabled={driveLoading}
+                    onClick={() => void onDriveRefreshFiles()}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${driveLoading ? "animate-spin" : ""}`} />{" "}
+                    Täzele
+                  </Button>
+                </div>
+
+                {driveLoading ? (
+                  <div className="space-y-2">
+                    <div className="h-10 animate-pulse rounded-xl bg-secondary" />
+                    <div className="h-10 animate-pulse rounded-xl bg-secondary" />
+                  </div>
+                ) : driveFiles.length === 0 ? (
+                  <p className="rounded-xl border border-dashed p-3 text-center text-xs text-muted-foreground">
+                    Google Drive-da häzir sinhron faýly ýok.
+                  </p>
+                ) : (
+                  <ul className="divide-y rounded-xl border">
+                    {driveFiles.map((f) => (
+                      <li
+                        key={f.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2.5 text-xs"
+                      >
+                        <span className="flex min-w-0 items-center gap-2 font-medium">
+                          <FileJson className="h-4 w-4 shrink-0 text-primary" />
+                          <span className="truncate">{f.name}</span>
+                        </span>
+                        <span className="shrink-0 tabular-nums text-muted-foreground">
+                          {fmtTime(f.modifiedTime)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="grid grid-cols-1 gap-2">
+                  <Button
+                    className="min-h-[44px] w-full"
+                    disabled={syncing || driveLoading}
+                    onClick={() => void onDriveSyncStart()}
+                  >
+                    <Cloud className="h-4 w-4" />{" "}
+                    {driveFiles.length > 0
+                      ? "Drive-dan al · birleşdir · poz"
+                      : "Google Drive sinhrony"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="min-h-[44px] w-full"
+                    disabled={syncing || driveLoading}
+                    onClick={onDriveUploadStart}
+                  >
+                    <Upload className="h-4 w-4" /> Drive-a täze sinhron faýlyny goý
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {cloudUserEmail && (onOpenCloudWorkspace || onCloudSignOut) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                {onOpenCloudWorkspace && (
+                  <Button size="sm" variant="outline" onClick={onOpenCloudWorkspace}>
+                    Maşgala sahypasyny aç
+                  </Button>
+                )}
+                {onCloudSignOut && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-expense"
+                    onClick={() => void onCloudSignOut()}
+                  >
+                    <LogOut className="h-3.5 w-3.5" /> Çykmak
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {subTab === "lan" && (
+          <div className="space-y-4">
+            <div>
+              <div className="mb-2 text-xs font-semibold text-muted-foreground">
+                1. Bu enjamyň wezipesi
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  variant={state.role === "server" ? "default" : "outline"}
+                  aria-pressed={state.role === "server"}
+                  className="min-h-[44px]"
+                  onClick={() => onUpdateState((prev) => ({ ...prev, role: "server" }))}
+                >
+                  A — Serwer
+                </Button>
+                <Button
+                  variant={state.role === "client" ? "default" : "outline"}
+                  aria-pressed={state.role === "client"}
+                  className="min-h-[44px]"
+                  onClick={() => onUpdateState((prev) => ({ ...prev, role: "client" }))}
+                >
+                  B — Birikýän
+                </Button>
+              </div>
+            </div>
+
+            <div className="divide-y border-t border-b">
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 py-2.5 text-sm font-medium">
+                <span className="flex items-center gap-2">
+                  <Wifi className="h-4 w-4 text-primary" /> Router Wi-Fi
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="Router Wi-Fi"
+                  checked={state.wifiOn}
+                  onChange={(e) => onUpdateState((prev) => ({ ...prev, wifiOn: e.target.checked }))}
+                  className="h-5 w-5 accent-primary"
+                />
+              </label>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 py-2.5 text-sm font-medium">
+                <span className="flex items-center gap-2">
+                  <Smartphone className="h-4 w-4 text-primary" /> Hotspot (internetsiz)
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="Hotspot"
+                  checked={state.hotspotOn}
+                  onChange={(e) =>
+                    onUpdateState((prev) => ({
+                      ...prev,
+                      hotspotOn: e.target.checked,
+                      serverRunning:
+                        e.target.checked && prev.role === "server" ? true : prev.serverRunning,
+                    }))
+                  }
+                  className="h-5 w-5 accent-primary"
+                />
+              </label>
+            </div>
+
+            {state.role === "server" ? (
+              <div className="space-y-3">
+                <label className="flex min-h-[44px] items-center justify-between text-sm font-medium">
+                  <span>{state.serverRunning ? "Ýerli serwer: açyk" : "Ýerli serwer: ýapyk"}</span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="Ýerli serwer"
+                    checked={state.serverRunning}
+                    onChange={(e) =>
+                      onUpdateState((prev) => ({ ...prev, serverRunning: e.target.checked }))
+                    }
+                    className="h-5 w-5 accent-primary"
+                  />
+                </label>
+                <div className="rounded-xl bg-secondary p-3">
+                  <div className="text-xs text-muted-foreground">Jübütleme kody</div>
+                  <div className="mt-0.5 text-xl font-extrabold tracking-widest tabular-nums">
+                    {hidden ? "••••••" : state.serverPairCode}
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    className="flex-1"
+                    onClick={() => {
+                      const nextCode = String(Math.floor(100000 + Math.random() * 900000));
+                      onUpdateState((prev) => ({ ...prev, serverPairCode: nextCode }));
+                      setHidden(false);
+                    }}
+                  >
+                    Täze kod
+                  </Button>
+                  <Button variant="ghost" className="flex-1" onClick={() => setHidden(!hidden)}>
+                    {hidden ? "Görkez" : "Gizle"}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Brauzerden internetsiz geçirmek üçin «Faýl» bölüminden JSON faýlyny ulanyň.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <label className="block text-xs font-semibold text-muted-foreground">
+                  Serwer salgysy
+                  <input
+                    className={field}
+                    placeholder="192.168.1.20:8765 (hotspotda boş goýuň)"
+                    value={state.serverAddress}
+                    onChange={(e) =>
+                      onUpdateState((prev) => ({ ...prev, serverAddress: e.target.value }))
+                    }
+                  />
+                </label>
+                <label className="block text-xs font-semibold text-muted-foreground">
+                  Jübütleme kody
+                  <input
+                    className={field}
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="6 sanly kod"
+                    value={state.pairCode}
+                    onChange={(e) =>
+                      onUpdateState((prev) => ({
+                        ...prev,
+                        pairCode: e.target.value.replace(/\D/g, ""),
+                      }))
+                    }
+                  />
+                </label>
+                <div className="text-xs text-muted-foreground">
+                  Soňky Wi-Fi / Hotspot sinhrony: {fmtTime(state.lastSync)}
+                </div>
+                <Button
+                  className="min-h-[44px] w-full"
+                  disabled={syncing}
+                  onClick={() => void onSyncNow()}
+                >
+                  <RefreshCw className={syncing ? "animate-spin" : ""} />{" "}
+                  {syncing ? "Sinhronlaşýar…" : "Birik we sinhronla"}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {subTab === "file" && (
+          <div className="space-y-3">
+            <p className="text-xs text-muted-foreground">
+              Bluetooth, Telegram ýa-da kabel arkaly Android bilen JSON faýlyny alyş-çalyş ediň.
+              Soňky birleşdirme: {fmtTime(state.lastFileSync)}.
+            </p>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void onImportFile(file);
+              }}
+            />
+            <Button
+              variant="outline"
+              className="min-h-[44px] w-full"
+              onClick={() => void onExportShare()}
+            >
+              <Send className="h-4 w-4" /> Faýl hökmünde iber
+            </Button>
+            <Button variant="outline" className="min-h-[44px] w-full" onClick={onExportDownload}>
+              <Download className="h-4 w-4" /> Telefona ýükle
+            </Button>
+            <Button className="min-h-[44px] w-full" onClick={() => fileInputRef.current?.click()}>
+              <Upload className="h-4 w-4" /> Faýldan birleşdir
+            </Button>
+          </div>
+        )}
+
+        {syncStatus && (
+          <p
+            role="status"
+            className={`rounded-xl p-3 text-xs font-semibold ${
+              syncStatus.kind === "err"
+                ? "bg-expense/15 text-expense"
+                : syncStatus.kind === "ok"
+                  ? "bg-income/15 text-income"
+                  : "bg-secondary text-secondary-foreground"
+            }`}
+          >
+            {syncStatus.text}
+          </p>
+        )}
       </div>
-      {role === "server" ? <div className="space-y-3">
-        <h3 className="text-sm font-bold">Ýerli serwer</h3>
-        <label className="flex items-center justify-between text-sm">
-          <span>{running ? "Synag serweri: açyk" : "Synag serweri: ýapyk"}</span>
-          <input type="checkbox" role="switch" aria-label="Ýerli serwer" checked={running} onChange={(e) => setRunning(e.target.checked)} className="h-5 w-5 accent-primary" />
-        </label>
-        <p className="text-sm text-muted-foreground">Nusga salgy: 192.168.43.1:8765</p>
-        <p className="text-sm font-bold">Jübütleme kody: {hidden ? "gizlenen" : code}</p>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={() => { setCode(String(Math.floor(100000 + Math.random() * 900000))); setHidden(false); }}>Täze kod</Button>
-          <Button variant="ghost" onClick={() => setHidden(!hidden)}>{hidden ? "Kody görkez" : "Kody gizle"}</Button>
-        </div>
-      </div> : <div className="space-y-3">
-        <h3 className="text-sm font-bold">Serwere birikmek</h3>
-        <label className="block text-xs font-semibold text-muted-foreground">Serwer salgysy
-          <input className={field} placeholder="A telefonyň salgysy" value={address} onChange={(e) => setAddress(e.target.value)} />
-        </label>
-        <label className="block text-xs font-semibold text-muted-foreground">Jübütleme kody
-          <input className={field} inputMode="numeric" maxLength={6} placeholder="6 sanly kod" value={pairCode} onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))} />
-        </label>
-        <Button className="h-auto w-full whitespace-normal" onClick={() => setMessage("Synag: birikme sazlamalary girizildi. Bu brauzer A telefonyň serwerine birikmeýär.")}><RefreshCw /> Ýatda sakla we sinhronla</Button>
-      </div>}
-      <div className="space-y-2 border-t pt-4">
-        <h3 className="flex items-center gap-2 text-sm font-bold"><FolderSync className="h-4 w-4 text-primary" /> Faýl arkaly sinhron</h3>
-        {[
-          { label: "Eksport: faýly iber", Icon: Send },
-          { label: "Eksport: telefona sakla", Icon: Download },
-          { label: "Import: faýly birleşdir", Icon: Upload },
-        ].map(({ label, Icon }) => <Button key={label} variant="outline" className="h-auto w-full whitespace-normal" onClick={() => setMessage(`Synag: «${label}». Hakyky faýly APK-nyň Sazlama bölüminde saýlap bolýar.`)}><Icon />{label}</Button>)}
-      </div>
-      {message && <p role="status" className="text-sm font-semibold text-primary">{message}</p>}
     </section>
   );
 }

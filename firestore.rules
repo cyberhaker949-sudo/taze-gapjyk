@@ -1,0 +1,360 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Primitives & Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidJoinCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isFamilyMember(familyId) {
+      return isVerifiedUser()
+        && isValidId(familyId)
+        && exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid));
+    }
+
+    function isFamilyMemberAfter(familyId) {
+      return isVerifiedUser()
+        && isValidId(familyId)
+        && existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid));
+    }
+
+    // 3. Entity Validators (Anti-Update-Gap Blueprints)
+    function isValidUserLink(data, userId) {
+      return data.keys().hasAll(['userId', 'familyId', 'displayName', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'familyId', 'displayName', 'updatedAt'])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.familyId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.updatedAt == request.time;
+    }
+
+    function isValidJoinCodeDoc(data, code) {
+      return data.keys().hasAll(['code', 'familyId', 'familyName', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['code', 'familyId', 'familyName', 'createdBy', 'createdAt'])
+        && data.code == code
+        && isValidJoinCode(data.code)
+        && isValidId(data.familyId)
+        && data.familyName is string
+        && data.familyName.size() >= 1
+        && data.familyName.size() <= 80
+        && data.createdBy == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidFamily(data, familyId) {
+      return data.keys().hasAll(['id', 'name', 'joinCode', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['id', 'name', 'joinCode', 'createdBy', 'createdAt'])
+        && data.id == familyId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && isValidJoinCode(data.joinCode)
+        && data.createdBy == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidMember(data, memberId) {
+      return data.keys().hasAll(['id', 'userId', 'displayName', 'joinCode', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'displayName', 'joinCode', 'createdAt'])
+        && data.id == memberId
+        && data.userId == memberId
+        && data.userId == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && isValidJoinCode(data.joinCode)
+        && data.createdAt == request.time;
+    }
+
+    function isValidTransaction(data, txId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'memberName', 'type', 'amount', 'category',
+          'note', 'date', 'updatedAtMs', 'serverUpdatedAt', 'deleted'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'memberName', 'type', 'amount', 'category',
+          'note', 'date', 'updatedAtMs', 'serverUpdatedAt', 'deleted'
+        ])
+        && data.id == txId
+        && isValidId(data.userId)
+        && data.memberName is string
+        && data.memberName.size() >= 1
+        && data.memberName.size() <= 60
+        && (data.type == 'income' || data.type == 'expense')
+        && data.amount is int
+        && data.amount > 0
+        && data.amount <= 2147483647
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 80
+        && data.note is string
+        && data.note.size() <= 300
+        && data.date is string
+        && data.date.size() >= 10
+        && data.date.size() <= 40
+        && data.updatedAtMs is int
+        && data.updatedAtMs >= 0
+        && data.serverUpdatedAt == request.time
+        && data.deleted is bool;
+    }
+
+    function isValidBudget(data, budgetId) {
+      return data.keys().hasAll(['id', 'category', 'monthlyLimit', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'category', 'monthlyLimit', 'updatedAt'])
+        && data.id == budgetId
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 80
+        && data.monthlyLimit is int
+        && data.monthlyLimit > 0
+        && data.monthlyLimit <= 2147483647
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDebt(data, debtId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'memberName', 'direction', 'person',
+          'amount', 'note', 'settled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'memberName', 'direction', 'person',
+          'amount', 'note', 'settled', 'createdAt', 'updatedAt'
+        ])
+        && data.id == debtId
+        && isValidId(data.userId)
+        && data.memberName is string
+        && data.memberName.size() >= 1
+        && data.memberName.size() <= 60
+        && (data.direction == 'borrowed' || data.direction == 'lent')
+        && data.person is string
+        && data.person.size() >= 1
+        && data.person.size() <= 80
+        && data.amount is int
+        && data.amount > 0
+        && data.amount <= 2147483647
+        && data.note is string
+        && data.note.size() <= 300
+        && data.settled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidShoppingItem(data, itemId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'memberName', 'name', 'note', 'bought', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'memberName', 'name', 'note', 'bought', 'createdAt', 'boughtAt', 'updatedAt'
+        ])
+        && data.id == itemId
+        && isValidId(data.userId)
+        && data.memberName is string
+        && data.memberName.size() >= 1
+        && data.memberName.size() <= 60
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.note is string
+        && data.note.size() <= 300
+        && data.bought is bool
+        && data.createdAt is timestamp
+        && (!('boughtAt' in data) || data.boughtAt == null || (data.boughtAt is string && data.boughtAt.size() <= 40))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCategory(data, catId) {
+      return data.keys().hasAll([
+          'id', 'kind', 'name', 'deleted', 'createdAt', 'updatedAtMs', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'kind', 'name', 'deleted', 'createdAt', 'updatedAtMs', 'serverUpdatedAt'
+        ])
+        && data.id == catId
+        && (data.kind == 'income' || data.kind == 'expense')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAtMs is int
+        && data.updatedAtMs >= 0
+        && data.serverUpdatedAt == request.time;
+    }
+
+    // 4. Collection Rules
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserLink(incoming(), userId)
+        && isFamilyMemberAfter(incoming().familyId);
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserLink(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['familyId', 'displayName', 'updatedAt'])
+        && isFamilyMemberAfter(incoming().familyId);
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+
+    match /joinCodes/{code} {
+      allow get: if isVerifiedUser() && isValidJoinCode(code);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidJoinCode(code)
+        && isValidJoinCodeDoc(incoming(), code)
+        && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.joinCode == code
+        && isFamilyMemberAfter(incoming().familyId);
+      allow update, delete: if false;
+    }
+
+    match /families/{familyId} {
+      allow get: if isFamilyMember(familyId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(familyId)
+        && isValidFamily(incoming(), familyId)
+        && isFamilyMemberAfter(familyId);
+      allow update, delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isFamilyMember(familyId) && isValidId(memberId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isOwner(memberId)
+          && isValidId(familyId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), memberId)
+          && getAfter(/databases/$(database)/documents/families/$(familyId)).data.joinCode == incoming().joinCode;
+        allow update: if false;
+        allow delete: if isOwner(memberId) && isValidId(familyId) && isValidId(memberId);
+      }
+
+      match /transactions/{txId} {
+        allow get: if isFamilyMember(familyId) && isValidId(txId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isVerifiedUser()
+          && isValidId(txId)
+          && isValidTransaction(incoming(), txId)
+          && incoming().userId == request.auth.uid
+          && isFamilyMember(familyId);
+        allow update: if isVerifiedUser()
+          && isValidId(txId)
+          && isValidTransaction(incoming(), txId)
+          && incoming().userId == existing().userId
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'type', 'amount', 'category', 'note', 'date', 'memberName',
+            'updatedAtMs', 'serverUpdatedAt', 'deleted'
+          ])
+          && isFamilyMember(familyId);
+        allow delete: if false;
+      }
+
+      match /budgets/{budgetId} {
+        allow get: if isFamilyMember(familyId) && isValidId(budgetId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isVerifiedUser()
+          && isValidId(budgetId)
+          && isValidBudget(incoming(), budgetId)
+          && isFamilyMember(familyId);
+        allow update: if isVerifiedUser()
+          && isValidId(budgetId)
+          && isValidBudget(incoming(), budgetId)
+          && incoming().category == existing().category
+          && incoming().diff(existing()).affectedKeys().hasOnly(['monthlyLimit', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isFamilyMember(familyId) && isValidId(budgetId);
+      }
+
+      match /debts/{debtId} {
+        allow get: if isFamilyMember(familyId) && isValidId(debtId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isVerifiedUser()
+          && isValidId(debtId)
+          && isValidDebt(incoming(), debtId)
+          && incoming().userId == request.auth.uid
+          && incoming().createdAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerifiedUser()
+          && isValidId(debtId)
+          && isValidDebt(incoming(), debtId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['settled', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isFamilyMember(familyId) && isValidId(debtId);
+      }
+
+      match /shopping_items/{itemId} {
+        allow get: if isFamilyMember(familyId) && isValidId(itemId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isVerifiedUser()
+          && isValidId(itemId)
+          && isValidShoppingItem(incoming(), itemId)
+          && incoming().userId == request.auth.uid
+          && incoming().createdAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerifiedUser()
+          && isValidId(itemId)
+          && isValidShoppingItem(incoming(), itemId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['bought', 'boughtAt', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isFamilyMember(familyId) && isValidId(itemId);
+      }
+
+      match /categories/{catId} {
+        allow get: if isFamilyMember(familyId) && isValidId(catId);
+        allow list: if isFamilyMember(familyId);
+        allow create: if isVerifiedUser()
+          && isValidId(catId)
+          && isValidCategory(incoming(), catId)
+          && incoming().createdAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerifiedUser()
+          && isValidId(catId)
+          && isValidCategory(incoming(), catId)
+          && incoming().kind == existing().kind
+          && incoming().name == existing().name
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'updatedAtMs', 'serverUpdatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if false;
+      }
+    }
+  }
+}
