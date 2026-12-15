@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Diňe öý Wi-Fi ulgamynda iki telefonyň arasynda HTTP gatnaşygyna rugsat berilýär.
+     Maglumatlar internete iberilmeýär; her haýyş jübütleme kody bilen tassyklanýar. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

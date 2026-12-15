@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Gapjyk" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#1F4A3C</item>
+        <item name="android:windowBackground">#F2F5F3</item>
+    </style>
+</resources>
