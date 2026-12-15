@@ -1,6 +1,8 @@
 import { useRef, useState } from "react";
 import {
+  Check,
   Cloud,
+  Copy,
   Download,
   FileJson,
   FolderSync,
@@ -9,11 +11,13 @@ import {
   Send,
   Smartphone,
   Upload,
+  Users,
   Wifi,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GoogleSignInButton } from "@/components/google-sign-in-button";
 import { type DriveSyncFile } from "@/lib/drive-sync";
+import { type Family, type Member } from "@/lib/finance";
 import { type OfflineState } from "@/lib/offline-sync";
 
 const field =
@@ -28,8 +32,12 @@ export interface SyncPanelProps {
   syncing: boolean;
   syncStatus: { kind: "ok" | "err" | "info"; text: string } | null;
   cloudUserEmail?: string | null;
+  cloudFamily?: { family: Family; members: Member[] } | null;
+  cloudFamilyLoading?: boolean;
   onCloudSignOut?: () => Promise<void>;
-  onOpenCloudWorkspace?: () => void;
+  onCloudFamilySync?: () => Promise<void>;
+  onCreateCloudFamily?: (familyName: string, memberName: string) => Promise<void>;
+  onJoinCloudFamily?: (code: string, memberName: string) => Promise<void>;
   driveConnected: boolean;
   driveFiles: DriveSyncFile[];
   driveLoading: boolean;
@@ -63,8 +71,12 @@ export function ApkSyncPreview({
   syncing,
   syncStatus,
   cloudUserEmail,
+  cloudFamily,
+  cloudFamilyLoading,
   onCloudSignOut,
-  onOpenCloudWorkspace,
+  onCloudFamilySync,
+  onCreateCloudFamily,
+  onJoinCloudFamily,
   driveConnected,
   driveFiles,
   driveLoading,
@@ -79,7 +91,23 @@ export function ApkSyncPreview({
 }: SyncPanelProps) {
   const [subTab, setSubTab] = useState<SyncSubTab>("drive");
   const [hidden, setHidden] = useState(false);
+  const [showFamilySetup, setShowFamilySetup] = useState(false);
+  const [famName, setFamName] = useState(state.familyName);
+  const [memName, setMemName] = useState(state.memberName);
+  const [joinCode, setJoinCode] = useState("");
+  const [familyBusy, setFamilyBusy] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const runFamilyAction = async (fn: () => Promise<void>) => {
+    setFamilyBusy(true);
+    try {
+      await fn();
+      setShowFamilySetup(false);
+    } finally {
+      setFamilyBusy(false);
+    }
+  };
 
   return (
     <section aria-label="Sinhronlaşdyrma" className="space-y-4">
@@ -87,8 +115,7 @@ export function ApkSyncPreview({
         <div>
           <h2 className="text-base font-bold">Enjamlar arasynda sinhron</h2>
           <p className="mt-1 text-xs text-muted-foreground">
-            Ýazgylar ilki şu enjamda saklanýar. Aşakdan bir usuly saýlap beýleki enjamlar bilen
-            deňleşdiriň.
+            Ähli ýazgylar enjamda saklanýar. Beýleki enjamlar bilen deňleşdirmek üçin usul saýlaň.
           </p>
         </div>
 
@@ -120,23 +147,13 @@ export function ApkSyncPreview({
 
         {subTab === "drive" && (
           <div className="space-y-4">
-            <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 border-b pb-3 text-sm font-semibold">
-              <div>
-                <div>Google Drive bulut sinhrony</div>
-                <div className="text-xs font-normal text-muted-foreground">
-                  Soňky sinhron: {fmtTime(state.lastCloudSync)}
-                  {cloudUserEmail ? ` · ${cloudUserEmail}` : ""}
-                </div>
+            <div className="border-b pb-3">
+              <div className="text-sm font-semibold">Google Drive sinhrony</div>
+              <div className="mt-0.5 text-xs text-muted-foreground">
+                Soňky sinhron: {fmtTime(state.lastCloudSync)}
+                {cloudUserEmail ? ` · ${cloudUserEmail}` : ""}
               </div>
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label="Google Drive bulut sinhrony"
-                checked={state.cloudOn}
-                onChange={(e) => onUpdateState((prev) => ({ ...prev, cloudOn: e.target.checked }))}
-                className="h-5 w-5 shrink-0 accent-primary"
-              />
-            </label>
+            </div>
 
             {!driveConnected || driveNeedsReauth ? (
               <div className="space-y-3">
@@ -220,22 +237,142 @@ export function ApkSyncPreview({
               </div>
             )}
 
-            {cloudUserEmail && (onOpenCloudWorkspace || onCloudSignOut) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-                {onOpenCloudWorkspace && (
-                  <Button size="sm" variant="outline" onClick={onOpenCloudWorkspace}>
-                    Maşgala sahypasyny aç
-                  </Button>
+            {cloudUserEmail && (
+              <div className="space-y-3 border-t pt-3">
+                {cloudFamilyLoading ? (
+                  <div className="h-10 animate-pulse rounded-xl bg-secondary" />
+                ) : cloudFamily ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-foreground">
+                        Maşgala buluty · {cloudFamily.family.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard
+                            ?.writeText(cloudFamily.family.joinCode)
+                            .then(() => {
+                              setCopiedCode(true);
+                              setTimeout(() => setCopiedCode(false), 2000);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center gap-1 font-bold tabular-nums text-primary"
+                      >
+                        Kod: {cloudFamily.family.joinCode}
+                        {copiedCode ? (
+                          <Check className="h-3.5 w-3.5 text-income" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Agzalar ({cloudFamily.members.length}):{" "}
+                      {cloudFamily.members.map((m) => m.name).join(" · ")}
+                    </p>
+                    {onCloudFamilySync && (
+                      <Button
+                        variant="outline"
+                        className="min-h-[44px] w-full"
+                        disabled={syncing || familyBusy}
+                        onClick={() => void runFamilyAction(onCloudFamilySync)}
+                      >
+                        <RefreshCw className={familyBusy ? "animate-spin" : ""} /> Maşgala buluty
+                        bilen deňleşdir
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-between px-2 text-xs font-semibold"
+                      onClick={() => setShowFamilySetup((v) => !v)}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Users className="h-4 w-4 text-primary" /> Maşgala buluty (6 sanly kod
+                        bilen)
+                      </span>
+                      <span className="text-muted-foreground">
+                        {showFamilySetup ? "Ýap" : "Aç"}
+                      </span>
+                    </Button>
+                    {showFamilySetup && (
+                      <div className="space-y-3 rounded-xl bg-secondary/50 p-3">
+                        {onCreateCloudFamily && (
+                          <div className="space-y-2">
+                            <div className="text-xs font-semibold">Täze maşgala döretmek</div>
+                            <input
+                              className={field}
+                              placeholder="Maşgala ady"
+                              value={famName}
+                              onChange={(e) => setFamName(e.target.value)}
+                            />
+                            <input
+                              className={field}
+                              placeholder="Siziň adyňyz"
+                              value={memName}
+                              onChange={(e) => setMemName(e.target.value)}
+                            />
+                            <Button
+                              size="sm"
+                              className="min-h-[40px] w-full"
+                              disabled={familyBusy || !famName.trim() || !memName.trim()}
+                              onClick={() =>
+                                void runFamilyAction(() =>
+                                  onCreateCloudFamily(famName.trim(), memName.trim()),
+                                )
+                              }
+                            >
+                              Döretmek
+                            </Button>
+                          </div>
+                        )}
+                        {onJoinCloudFamily && (
+                          <div className="space-y-2 border-t pt-2.5">
+                            <div className="text-xs font-semibold">6 sanly kod bilen goşulmak</div>
+                            <input
+                              className={field}
+                              placeholder="6 sanly kod"
+                              inputMode="numeric"
+                              maxLength={6}
+                              value={joinCode}
+                              onChange={(e) => setJoinCode(e.target.value.replace(/\D/g, ""))}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="min-h-[40px] w-full"
+                              disabled={familyBusy || joinCode.length !== 6 || !memName.trim()}
+                              onClick={() =>
+                                void runFamilyAction(() =>
+                                  onJoinCloudFamily(joinCode, memName.trim()),
+                                )
+                              }
+                            >
+                              Goşulmak
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
+
                 {onCloudSignOut && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="text-expense"
-                    onClick={() => void onCloudSignOut()}
-                  >
-                    <LogOut className="h-3.5 w-3.5" /> Çykmak
-                  </Button>
+                  <div className="flex justify-end">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-expense"
+                      onClick={() => void onCloudSignOut()}
+                    >
+                      <LogOut className="h-3.5 w-3.5" /> Hasapdan çykmak
+                    </Button>
+                  </div>
                 )}
               </div>
             )}
@@ -393,13 +530,13 @@ export function ApkSyncPreview({
         {subTab === "file" && (
           <div className="space-y-3">
             <p className="text-xs text-muted-foreground">
-              Bluetooth, Telegram ýa-da kabel arkaly Android bilen JSON faýlyny alyş-çalyş ediň.
-              Soňky birleşdirme: {fmtTime(state.lastFileSync)}.
+              Quick Share, Bluetooth, Telegram ýa-da kabel arkaly beýleki telefonyňyza sinhron
+              faýlyny iberiň we birleşdiriň. Soňky birleşdirme: {fmtTime(state.lastFileSync)}.
             </p>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".json,application/json"
+              accept=".json,.txt,application/json,text/plain"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -412,7 +549,7 @@ export function ApkSyncPreview({
               className="min-h-[44px] w-full"
               onClick={() => void onExportShare()}
             >
-              <Send className="h-4 w-4" /> Faýl hökmünde iber
+              <Send className="h-4 w-4" /> Paýlaş (Quick Share, Telegram...)
             </Button>
             <Button variant="outline" className="min-h-[44px] w-full" onClick={onExportDownload}>
               <Download className="h-4 w-4" /> Telefona ýükle

@@ -926,7 +926,7 @@ export async function syncOfflineSnapshotWithCloud(
         ok: false,
         reason: "no_family",
         message:
-          "Bulut hasabynda heniz maşgala döredilmedik. «Bulut sahypasyny aç» basyp maşgala dörediň ýa-da goşulyň.",
+          "Bulut hasabynda heniz maşgala döredilmedik. Sazlamalar → Sinhron bölüminden maşgala dörediň ýa-da goşulyň.",
       };
     }
     const familyId = String(userSnap.data()["familyId"] ?? "");

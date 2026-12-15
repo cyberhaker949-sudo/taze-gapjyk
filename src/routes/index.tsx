@@ -14,20 +14,13 @@ import {
   ArrowUpRight,
   BarChart3,
   Check,
-  Cloud,
-  Copy,
   Download,
-  FileJson,
-  FolderSync,
   HandCoins,
   Home,
   List,
-  LogOut,
   Pencil,
   Plus,
   PlusCircle,
-  RefreshCw,
-  Send,
   Settings,
   ShoppingCart,
   Trash2,
@@ -57,32 +50,16 @@ import {
 } from "@/lib/finance";
 import {
   addCategory,
-  addDebt,
-  addItem,
   addTx,
-  clearBought,
   createFamily,
-  deleteDebt,
-  deleteItem,
   deleteTx,
   joinFamily,
-  mergeSnapshotToCloud,
-  removeBudget,
   removeCategory,
-  setBudget,
-  settleDebt,
-  signInWithGoogle,
   signOutCloud,
   syncOfflineSnapshotWithCloud,
-  toggleItem,
   updateTx,
-  useBudgets,
-  useCategories,
-  useDebts,
   useFamily,
   useSession,
-  useShopping,
-  useTx,
 } from "@/lib/data";
 import {
   type OfflineState,
@@ -100,7 +77,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { ApkSyncPreview } from "@/components/apk-sync-preview";
 import { DriveSyncConfirmDialog } from "@/components/drive-sync-confirm-dialog";
-import { GoogleSignInButton } from "@/components/google-sign-in-button";
 import { type ParsedSyncPayload, useGoogleDriveSync } from "@/hooks/use-drive-sync";
 
 export const Route = createFileRoute("/")({
@@ -191,71 +167,17 @@ function useOnlineStatus(): boolean {
   return online;
 }
 
-const MODE_KEY = "gapjyk_active_mode";
-
 function AppRoot() {
   return (
     <AppErrorBoundary>
-      <App />
+      <GapjykApp />
     </AppErrorBoundary>
   );
 }
 
-function App() {
-  const { authReady, user } = useSession();
-  const [mode, setMode] = useState<"local" | "cloud">("local");
-
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(MODE_KEY);
-      if (saved === "cloud") setMode("cloud");
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  const switchMode = useCallback((next: "local" | "cloud") => {
-    setMode(next);
-    try {
-      localStorage.setItem(MODE_KEY, next);
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  if (mode === "local") {
-    return (
-      <LocalApp authReady={authReady} cloudUser={user} onOpenCloud={() => switchMode("cloud")} />
-    );
-  }
-
-  if (!authReady) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-background font-sans text-muted-foreground">
-        Ýüklenýär…
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <AuthScreen onBackLocal={() => switchMode("local")} />;
-  }
-
-  return (
-    <FamilyGate userId={user.uid} authReady={authReady} onBackLocal={() => switchMode("local")} />
-  );
-}
-
-// ---------- Ýerli (internetsiz + bulut + Wi-Fi/Hotspot + faýl) iş görnüşi ----------
-function LocalApp({
-  authReady,
-  cloudUser,
-  onOpenCloud,
-}: {
-  authReady: boolean;
-  cloudUser: { uid: string; email: string | null; displayName: string | null } | null;
-  onOpenCloud: () => void;
-}) {
+// ---------- Bitewi Gapjyk programmasy (offline-ilki + Drive / Bulut / Wi-Fi / Faýl) ----------
+function GapjykApp() {
+  const { authReady, user: cloudUser } = useSession();
   const online = useOnlineStatus();
   const [state, setState] = useState<OfflineState>(() => loadOfflineState());
   const [tab, setTab] = useState<Tab>("home");
@@ -266,6 +188,8 @@ function LocalApp({
     text: string;
   } | null>(null);
   const driveSync = useGoogleDriveSync(Boolean(cloudUser));
+  const familyQuery = useFamily(cloudUser?.uid ?? "", Boolean(authReady && cloudUser));
+  const syncedFamilyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setState(loadOfflineState());
@@ -282,22 +206,64 @@ function LocalApp({
     });
   }, []);
 
+  const activeCloudFamily = familyQuery.data ?? null;
+
   const family: Family = useMemo(
-    () => ({ id: "local", name: state.familyName, joinCode: state.serverPairCode }),
-    [state.familyName, state.serverPairCode],
+    () => ({
+      id: activeCloudFamily?.family.id ?? "local",
+      name: activeCloudFamily?.family.name ?? state.familyName,
+      joinCode: activeCloudFamily?.family.joinCode ?? state.serverPairCode,
+    }),
+    [activeCloudFamily, state.familyName, state.serverPairCode],
   );
   const member: Member = useMemo(
-    () => ({ id: "local-me", userId: state.deviceId, name: state.memberName }),
-    [state.deviceId, state.memberName],
+    () => ({
+      id: activeCloudFamily?.me.id ?? "local-me",
+      userId: cloudUser?.uid ?? state.deviceId,
+      name: activeCloudFamily?.me.name ?? state.memberName,
+    }),
+    [activeCloudFamily, cloudUser?.uid, state.deviceId, state.memberName],
   );
 
   const visibleTxs = useMemo(() => state.txs.filter((t) => !t.deleted), [state.txs]);
+
+  const allMembers: Member[] = useMemo(() => {
+    const map = new Map<string, Member>();
+    map.set(member.name, member);
+    for (const m of activeCloudFamily?.members ?? []) {
+      map.set(m.name, m);
+    }
+    for (const t of visibleTxs) {
+      if (t.member && !map.has(t.member)) {
+        map.set(t.member, { id: `m-${t.member}`, userId: t.member, name: t.member });
+      }
+    }
+    return [...map.values()];
+  }, [activeCloudFamily?.members, member, visibleTxs]);
+
+  useEffect(() => {
+    const famId = activeCloudFamily?.family.id;
+    if (!famId || !online || syncedFamilyRef.current === famId) return;
+    syncedFamilyRef.current = famId;
+    const snap = loadOfflineState();
+    void syncOfflineSnapshotWithCloud(snap.txs, snap.cats, snap.memberName).then((res) => {
+      if (!res.ok) return;
+      updateState((prev) => ({
+        ...prev,
+        familyName: res.familyName || prev.familyName,
+        txs: mergeTransactions(prev.txs, res.cloudTxs).merged,
+        cats: mergeCategories(prev.cats, res.cloudCats).merged,
+        lastCloudSync: Date.now(),
+      }));
+    });
+  }, [activeCloudFamily?.family.id, online, updateState]);
 
   const addCat = (kind: TxType, name: string) => {
     const clean = name.trim();
     if (!clean) return;
     const id = `${kind}-${clean}`;
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     updateState((prev) => ({
       ...prev,
       cats: [
@@ -307,6 +273,9 @@ function LocalApp({
         { id, kind, name: clean, deleted: false, updatedAt: nowIso },
       ],
     }));
+    if (activeCloudFamily && online) {
+      void addCategory(activeCloudFamily.family.id, kind, clean, nowMs, false).catch(() => {});
+    }
   };
 
   const mergeLocalPayloads = useCallback(
@@ -361,9 +330,87 @@ function LocalApp({
     setSyncStatus({ kind: res.ok ? "ok" : "err", text: res.message });
   };
 
+  const handleCloudFamilySync = async () => {
+    if (!online) {
+      setSyncStatus({ kind: "err", text: "Bulut sinhrony üçin internet gerek." });
+      return;
+    }
+    setSyncing(true);
+    try {
+      const res = await syncOfflineSnapshotWithCloud(state.txs, state.cats, member.name);
+      if (!res.ok) {
+        setSyncStatus({ kind: "err", text: res.message });
+        return;
+      }
+      const txM = mergeTransactions(state.txs, res.cloudTxs);
+      const catM = mergeCategories(state.cats, res.cloudCats);
+      updateState((prev) => ({
+        ...prev,
+        familyName: res.familyName || prev.familyName,
+        txs: txM.merged,
+        cats: catM.merged,
+        lastCloudSync: Date.now(),
+      }));
+      setSyncStatus({
+        kind: "ok",
+        text: `Maşgala buluty deňleşdirildi: ${res.sentTx} iberildi, ${txM.changed} täzelendi.`,
+      });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleCreateCloudFamily = async (familyName: string, memberName: string) => {
+    try {
+      await createFamily(familyName, memberName);
+      const res = await syncOfflineSnapshotWithCloud(state.txs, state.cats, memberName);
+      if (res.ok) {
+        updateState((prev) => ({
+          ...prev,
+          familyName: res.familyName || familyName,
+          memberName,
+          txs: mergeTransactions(prev.txs, res.cloudTxs).merged,
+          cats: mergeCategories(prev.cats, res.cloudCats).merged,
+          lastCloudSync: Date.now(),
+        }));
+      }
+      setSyncStatus({ kind: "ok", text: "Maşgala buluty döredildi we ýazgylar deňleşdirildi." });
+    } catch {
+      setSyncStatus({ kind: "err", text: "Maşgala döredip bolmady, gaýtadan synanyşyň." });
+    }
+  };
+
+  const handleJoinCloudFamily = async (code: string, memberName: string) => {
+    try {
+      await joinFamily(code, memberName);
+      const res = await syncOfflineSnapshotWithCloud(state.txs, state.cats, memberName);
+      if (res.ok) {
+        updateState((prev) => ({
+          ...prev,
+          familyName: res.familyName || prev.familyName,
+          memberName,
+          txs: mergeTransactions(prev.txs, res.cloudTxs).merged,
+          cats: mergeCategories(prev.cats, res.cloudCats).merged,
+          lastCloudSync: Date.now(),
+        }));
+      }
+      setSyncStatus({ kind: "ok", text: "Maşgala bulutyna goşuldyňyz we ýazgylar birleşdirildi." });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "";
+      setSyncStatus({
+        kind: "err",
+        text:
+          msg === "bad_code"
+            ? "Kod nädogry. Maşgalany döredenden dogry 6 sanly kody soraň."
+            : "Maşgala goşulyp bolmady, gaýtadan synanyşyň.",
+      });
+    }
+  };
+
   const handleCloudSignOut = async () => {
+    syncedFamilyRef.current = null;
     await signOutCloud();
-    setSyncStatus({ kind: "info", text: "Bulut hasabyndan çykyldy." });
+    setSyncStatus({ kind: "info", text: "Google hasabyndan çykyldy." });
   };
 
   const handleSyncNow = async () => {
@@ -373,66 +420,27 @@ function LocalApp({
     try {
       const notes: string[] = [];
       let hasError = false;
-      let workingState = state;
 
-      if (workingState.cloudOn) {
-        if (!online) {
-          hasError = true;
-          notes.push("Bulut: internet birikmesi ýok.");
-        } else {
-          const prep = await driveSync.prepareDriveSync();
-          if (!prep.ok) {
-            hasError = true;
-            notes.push(prep.message);
-          } else {
-            notes.push("Google Drive sinhrony üçin tassyklama açyldy.");
-          }
-          if (cloudUser) {
-            const cloudRes = await syncOfflineSnapshotWithCloud(
-              workingState.txs,
-              workingState.cats,
-              workingState.memberName,
-            );
-            if (cloudRes.ok) {
-              const txMerged = mergeTransactions(workingState.txs, cloudRes.cloudTxs);
-              const catMerged = mergeCategories(workingState.cats, cloudRes.cloudCats);
-              workingState = {
-                ...workingState,
-                familyName: cloudRes.familyName || workingState.familyName,
-                txs: txMerged.merged,
-                cats: catMerged.merged,
-                lastCloudSync: Date.now(),
-              };
-              saveOfflineState(workingState);
-              setState(workingState);
-            }
-          }
-        }
-      }
-
-      if (workingState.wifiOn || workingState.hotspotOn) {
-        if (workingState.role === "client") {
-          const lanRes = await syncOverLan(workingState);
+      if (state.wifiOn || state.hotspotOn) {
+        if (state.role === "client") {
+          const lanRes = await syncOverLan(state);
           if (lanRes.ok && lanRes.nextState) {
-            workingState = lanRes.nextState;
-            setState(workingState);
+            setState(lanRes.nextState);
             notes.push(lanRes.message);
           } else {
             hasError = true;
             notes.push(lanRes.message);
           }
-        } else if (!workingState.cloudOn) {
+        } else {
           notes.push(
-            workingState.serverRunning
-              ? "A — Serwer: Android APK-da ýerli serwer açyk bolmaly. Brauzerden geçirmek üçin «Faýl arkaly sinhron» ulanyň."
+            state.serverRunning
+              ? "A — Serwer: Android APK-da ýerli serwer açyk bolmaly. Brauzerden geçirmek üçin «Faýl» bölümini ulanyň."
               : "Ýerli serwer ýapyk.",
           );
         }
-      }
-
-      if (notes.length === 0) {
+      } else {
         hasError = true;
-        notes.push("Sinhron usuly saýlanmadyk.");
+        notes.push("Wi-Fi ýa-da Hotspot usulyny açyň.");
       }
 
       setSyncStatus({
@@ -464,10 +472,16 @@ function LocalApp({
   const handleExportShare = async () => {
     try {
       const modeRes = await shareJsonFile(makeExportName(), exportPayload());
+      if (modeRes === "cancelled") {
+        setSyncStatus({ kind: "info", text: "Paýlaşmak ýatyryldy." });
+        return;
+      }
       setSyncStatus({
         kind: "ok",
         text:
-          modeRes === "shared" ? "Sinhron faýly paýlaşyldy." : "Sinhron faýly telefona ýüklenildi.",
+          modeRes === "shared"
+            ? "Sinhron faýly paýlaşyldy."
+            : "Faýl telefona ýüklenildi — ony Quick Share, Bluetooth ýa-da Telegram bilen iberiň.",
       });
     } catch {
       setSyncStatus({ kind: "err", text: "Faýly iberip bolmady." });
@@ -509,12 +523,12 @@ function LocalApp({
           </span>
         </div>
         <Button
-          variant="outline"
+          variant={tab === "settings" ? "secondary" : "ghost"}
           size="sm"
           className="shrink-0 whitespace-nowrap"
-          onClick={onOpenCloud}
+          onClick={() => setTab("settings")}
         >
-          <Cloud className="h-4 w-4" /> {authReady && cloudUser ? "Bulut" : "Buluta gir"}
+          <Settings className="h-4 w-4" /> Sazlamalar
         </Button>
       </header>
 
@@ -531,19 +545,23 @@ function LocalApp({
         {tab === "list" && (
           <ListView
             txs={visibleTxs}
-            members={[member]}
+            members={allMembers}
             onEdit={(t) => {
               setEditing(t);
               setTab("add");
             }}
             onDelete={(t) => {
-              const nowIso = new Date().toISOString();
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
               updateState((prev) => ({
                 ...prev,
                 txs: prev.txs.map((r) =>
                   r.id === t.id ? { ...r, deleted: true, updatedAt: nowIso } : r,
                 ),
               }));
+              if (activeCloudFamily && online) {
+                void deleteTx(activeCloudFamily.family.id, t.id).catch(() => {});
+              }
             }}
           />
         )}
@@ -552,11 +570,12 @@ function LocalApp({
             editing={editing}
             cats={state.cats}
             onSave={(t) => {
-              const nowIso = new Date().toISOString();
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
               const saved: Tx = {
                 ...t,
                 id: editing?.id ?? crypto.randomUUID(),
-                member: editing?.member ?? state.memberName,
+                member: editing?.member ?? member.name,
                 updatedAt: nowIso,
                 deleted: false,
               };
@@ -564,6 +583,17 @@ function LocalApp({
                 ...prev,
                 txs: [saved, ...prev.txs.filter((r) => r.id !== saved.id)],
               }));
+              if (activeCloudFamily && cloudUser && online) {
+                if (editing) {
+                  void updateTx(activeCloudFamily.family.id, editing.id, t).catch(() => {});
+                } else {
+                  void addTx(activeCloudFamily.family.id, cloudUser.uid, saved.member, {
+                    ...t,
+                    id: saved.id,
+                    updatedAtMs: nowMs,
+                  }).catch(() => {});
+                }
+              }
               if (!hasCategory(activeCategories(state.cats, t.type), t.category)) {
                 addCat(t.type, t.category);
               }
@@ -655,11 +685,10 @@ function LocalApp({
           <div className="space-y-4">
             <SettingsView
               family={family}
-              members={[member]}
+              members={allMembers}
               budgets={state.budgets}
               txs={visibleTxs}
               cats={state.cats}
-              localMode
               syncPanel={
                 <ApkSyncPreview
                   state={state}
@@ -668,8 +697,19 @@ function LocalApp({
                   syncing={syncing}
                   syncStatus={syncStatus}
                   cloudUserEmail={cloudUser?.email ?? null}
+                  cloudFamily={
+                    activeCloudFamily
+                      ? {
+                          family: activeCloudFamily.family,
+                          members: activeCloudFamily.members,
+                        }
+                      : null
+                  }
+                  cloudFamilyLoading={Boolean(cloudUser && familyQuery.isLoading)}
                   onCloudSignOut={handleCloudSignOut}
-                  onOpenCloudWorkspace={onOpenCloud}
+                  onCloudFamilySync={handleCloudFamilySync}
+                  onCreateCloudFamily={handleCreateCloudFamily}
+                  onJoinCloudFamily={handleJoinCloudFamily}
                   driveConnected={driveSync.driveConnected}
                   driveFiles={driveSync.driveFiles}
                   driveLoading={driveSync.driveLoading}
@@ -726,6 +766,9 @@ function LocalApp({
                     c.id === id ? { ...c, deleted: true, updatedAt: nowIso } : c,
                   ),
                 }));
+                if (activeCloudFamily && online) {
+                  void removeCategory(activeCloudFamily.family.id, id).catch(() => {});
+                }
               }}
             />
           </div>
@@ -786,502 +829,6 @@ function LocalApp({
                 kind: res.ok ? "ok" : "err",
                 text: res.message,
               });
-            });
-        }}
-      />
-    </div>
-  );
-}
-
-// ---------- Giriş (Google bilen bulut) ----------
-function AuthScreen({ onBackLocal }: { onBackLocal: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-
-  const submit = async () => {
-    setBusy(true);
-    setErr("");
-    try {
-      await signInWithGoogle();
-    } catch {
-      setErr("Google bilen girip bolmady. Penjire ýapylan ýa-da internet ýok bolup biler.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-hero p-6 font-sans">
-      <div className="w-full max-w-sm space-y-5 rounded-3xl bg-card p-6 shadow-card">
-        <div>
-          <h1 className="text-3xl font-extrabold text-primary">Gapjyk</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Maşgala pulunyň hasaby — bulut arkaly sinhron (internetsiz hem saklanýar)
-          </p>
-        </div>
-        {err && (
-          <p className="rounded-xl bg-expense/15 p-3 text-sm font-semibold text-expense">{err}</p>
-        )}
-        <GoogleSignInButton
-          label={busy ? "Girýär…" : "Google bilen girmek"}
-          disabled={busy}
-          onClick={() => void submit()}
-        />
-        <Button
-          variant="outline"
-          className="h-auto w-full rounded-xl py-3 text-sm font-semibold"
-          onClick={onBackLocal}
-        >
-          Internetsiz (ýerli) režime geç
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-// ---------- Maşgala döretmek / goşulmak ----------
-function FamilyGate({
-  userId,
-  authReady,
-  onBackLocal,
-}: {
-  userId: string;
-  authReady: boolean;
-  onBackLocal: () => void;
-}) {
-  const { data, isLoading, error } = useFamily(userId, authReady);
-  if (isLoading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-background font-sans text-muted-foreground">
-        Ýüklenýär…
-      </div>
-    );
-  }
-  if (error) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background p-6 text-center font-sans">
-        <p className="font-semibold text-expense">
-          Maglumaty ýükläp bolmady. Interneti barlaň ýa-da ýerli režimi açyň.
-        </p>
-        <Button variant="outline" onClick={onBackLocal}>
-          Ýerli režime geç
-        </Button>
-      </div>
-    );
-  }
-  if (!data) {
-    return <CreateOrJoin onBackLocal={onBackLocal} />;
-  }
-  return (
-    <Main
-      userId={userId}
-      family={data.family}
-      members={data.members}
-      me={data.me}
-      onBackLocal={onBackLocal}
-    />
-  );
-}
-
-function CreateOrJoin({ onBackLocal }: { onBackLocal: () => void }) {
-  const [famName, setFamName] = useState("");
-  const [myName1, setMyName1] = useState("");
-  const [code, setCode] = useState("");
-  const [myName2, setMyName2] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-
-  const run = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    setErr("");
-    try {
-      await fn();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (msg === "bad_code") {
-        setErr("Kod nädogry. Maşgalany döredenden dogry 6 sanly kody soraň.");
-      } else if (msg === "not_authenticated") {
-        setErr("Hasaba giriş täzelenmeli. Google bilen täzeden giriň.");
-      } else if (msg.includes("offline") || msg.includes("unavailable")) {
-        setErr("Internet birikmesi ýok ýa-da bulut hyzmaty elýeterli däl.");
-      } else if (msg.includes("permission") || msg.includes("PERMISSION_DENIED")) {
-        setErr("Maglumat bazasynda rugsat ýalňyşlygy. Täzeden girip synanyşyň.");
-      } else {
-        setErr("Ýalňyşlyk ýüze çykdy, gaýtadan synanyşyň.");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="min-h-screen bg-hero p-6 font-sans">
-      <div className="mx-auto mt-8 max-w-sm space-y-4">
-        <div className="text-center text-primary-foreground">
-          <h1 className="text-3xl font-extrabold">Gapjyk</h1>
-          <p className="mt-1 text-sm opacity-80">Maşgalaňyzy dörediň ýa-da bar maşgala goşulyň</p>
-        </div>
-        {err && (
-          <p className="rounded-xl bg-expense/15 p-3 text-sm font-semibold text-expense">{err}</p>
-        )}
-        <div className="rounded-3xl bg-card p-5 shadow-card">
-          <h2 className="font-bold">Täze maşgala döretmek</h2>
-          <div className="mt-3 space-y-3">
-            <input
-              className={input}
-              placeholder="Maşgala ady (mysal: Amanowlar)"
-              value={famName}
-              onChange={(e) => setFamName(e.target.value)}
-            />
-            <input
-              className={input}
-              placeholder="Siziň adyňyz"
-              value={myName1}
-              onChange={(e) => setMyName1(e.target.value)}
-            />
-            <Button
-              variant="ghost"
-              className={btn}
-              disabled={busy || !famName.trim() || !myName1.trim()}
-              onClick={() => void run(() => createFamily(famName.trim(), myName1.trim()))}
-            >
-              Döretmek
-            </Button>
-          </div>
-        </div>
-        <div className="rounded-3xl bg-card p-5 shadow-card">
-          <h2 className="font-bold">Kod bilen goşulmak</h2>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Maşgalany döreden adam size 6 sanly kody berýär
-          </p>
-          <div className="mt-3 space-y-3">
-            <input
-              className={input}
-              placeholder="6 sanly kod"
-              inputMode="numeric"
-              maxLength={6}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-            />
-            <input
-              className={input}
-              placeholder="Siziň adyňyz"
-              value={myName2}
-              onChange={(e) => setMyName2(e.target.value)}
-            />
-            <Button
-              variant="ghost"
-              className={btnGhost}
-              disabled={busy || code.length !== 6 || !myName2.trim()}
-              onClick={() => void run(() => joinFamily(code, myName2.trim()))}
-            >
-              Goşulmak
-            </Button>
-          </div>
-        </div>
-        <div className="flex flex-col items-center gap-2">
-          <Button
-            variant="ghost"
-            className="flex items-center gap-1 text-sm font-semibold text-primary-foreground/90"
-            onClick={onBackLocal}
-          >
-            Internetsiz (ýerli) režime geç
-          </Button>
-          <Button
-            variant="ghost"
-            className="flex items-center gap-1 text-sm font-semibold text-primary-foreground/80"
-            onClick={() => void signOutCloud()}
-          >
-            <LogOut className="h-4 w-4" /> Başga hasap bilen girmek
-          </Button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ---------- Esasy Bulut programmasy ----------
-function Main({
-  userId,
-  family,
-  members,
-  me,
-  onBackLocal,
-}: {
-  userId: string;
-  family: Family;
-  members: Member[];
-  me: Member;
-  onBackLocal: () => void;
-}) {
-  const online = useOnlineStatus();
-  const [tab, setTab] = useState<Tab>("home");
-  const [editing, setEditing] = useState<Tx | null>(null);
-  const [driveStatus, setDriveStatus] = useState<{
-    kind: "ok" | "err" | "info";
-    text: string;
-  } | null>(null);
-  const tx = useTx(family.id);
-  const budgets = useBudgets(family.id);
-  const debts = useDebts(family.id);
-  const shopping = useShopping(family.id);
-  const cats = useCategories(family.id);
-  const driveSync = useGoogleDriveSync(true);
-
-  const txs = tx.data;
-  const bgs = budgets.data;
-  const dbs = debts.data;
-  const items = shopping.data;
-  const catRows = cats.data;
-
-  return (
-    <div className="mx-auto flex min-h-screen w-full max-w-lg flex-col bg-background font-sans text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b px-4 py-3">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="text-lg font-extrabold text-primary whitespace-nowrap">Gapjyk</span>
-          <span className="text-xs text-muted-foreground whitespace-nowrap">
-            · {online ? "Bulut açyk" : "Internetsiz"}
-          </span>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          className="shrink-0 whitespace-nowrap"
-          onClick={onBackLocal}
-        >
-          Ýerli režim
-        </Button>
-      </header>
-
-      <main className="flex-1 px-4 pb-28 pt-4">
-        {tab === "home" && (
-          <HomeView
-            txs={txs}
-            budgets={bgs}
-            family={family}
-            me={me}
-            goSettings={() => setTab("settings")}
-          />
-        )}
-        {tab === "list" && (
-          <ListView
-            txs={txs}
-            members={members}
-            onEdit={(t) => {
-              setEditing(t);
-              setTab("add");
-            }}
-            onDelete={async (t) => {
-              await deleteTx(family.id, t.id);
-            }}
-          />
-        )}
-        {tab === "add" && (
-          <AddView
-            editing={editing}
-            cats={catRows}
-            onSave={async (t) => {
-              if (editing) await updateTx(family.id, editing.id, t);
-              else await addTx(family.id, userId, me.name, t);
-              if (!editing && !hasCategory(activeCategories(catRows, t.type), t.category)) {
-                await addCategory(family.id, t.type, t.category);
-              }
-              setEditing(null);
-              setTab("list");
-            }}
-          />
-        )}
-        {tab === "debts" && (
-          <DebtsView
-            debts={dbs}
-            onAdd={async (d) => {
-              await addDebt(family.id, userId, me.name, d);
-            }}
-            onSettle={async (id, s) => {
-              await settleDebt(family.id, id, s);
-            }}
-            onDelete={async (id) => {
-              await deleteDebt(family.id, id);
-            }}
-          />
-        )}
-        {tab === "shopping" && (
-          <ShoppingView
-            items={items}
-            onAdd={async (name, note) => {
-              await addItem(family.id, userId, me.name, name, note);
-            }}
-            onToggle={async (id, b) => {
-              await toggleItem(family.id, id, b);
-            }}
-            onDelete={async (id) => {
-              await deleteItem(family.id, id);
-            }}
-            onClear={async () => {
-              await clearBought(family.id);
-            }}
-          />
-        )}
-        {tab === "reports" && <ReportsView txs={txs} budgets={bgs} familyName={family.name} />}
-        {tab === "settings" && (
-          <SettingsView
-            family={family}
-            members={members}
-            budgets={bgs}
-            txs={txs}
-            cats={catRows}
-            onSetBudget={async (c, v) => {
-              await setBudget(family.id, c, v);
-            }}
-            onRemoveBudget={async (id) => {
-              await removeBudget(family.id, id);
-            }}
-            onAddCat={async (k, n) => {
-              await addCategory(family.id, k, n);
-            }}
-            onRemoveCat={async (id) => {
-              await removeCategory(family.id, id);
-            }}
-            cloudFileSync={{
-              onExportShare: async () => {
-                const json = buildExportJson({
-                  familyName: family.name,
-                  memberName: me.name,
-                  txs,
-                  cats: catRows,
-                  budgets: bgs,
-                  debts: dbs,
-                  shopping: items,
-                });
-                return shareJsonFile(
-                  `gapjyk-${family.name}-${new Date().toISOString().slice(0, 10)}.json`,
-                  json,
-                );
-              },
-              onExportDownload: () => {
-                const json = buildExportJson({
-                  familyName: family.name,
-                  memberName: me.name,
-                  txs,
-                  cats: catRows,
-                  budgets: bgs,
-                  debts: dbs,
-                  shopping: items,
-                });
-                downloadJsonFile(
-                  `gapjyk-${family.name}-${new Date().toISOString().slice(0, 10)}.json`,
-                  json,
-                );
-              },
-              onImportFile: async (file) => {
-                const text = await file.text();
-                const parsed = parseImportPayload(text);
-                const res = await mergeSnapshotToCloud(
-                  family.id,
-                  userId,
-                  me.name,
-                  parsed.txs,
-                  parsed.cats,
-                );
-                return `Buluta birleşdirildi: ${res.sentTx} amal, ${res.sentCats} kategoriýa goşuldy.`;
-              },
-            }}
-            cloudDriveSync={{
-              connected: driveSync.driveConnected,
-              files: driveSync.driveFiles,
-              loading: driveSync.driveLoading,
-              needsReauth: driveSync.driveNeedsReauth,
-              status: driveStatus,
-              onConnect: async () => {
-                const res = await driveSync.connectDrive();
-                setDriveStatus({ kind: res.ok ? "ok" : "err", text: res.message });
-              },
-              onRefresh: async () => {
-                await driveSync.refreshDriveFiles();
-              },
-              onStartSync: async () => {
-                const prep = await driveSync.prepareDriveSync();
-                if (!prep.ok) {
-                  setDriveStatus({ kind: "err", text: prep.message });
-                }
-              },
-              onStartUpload: () => {
-                const prep = driveSync.prepareDriveUpload();
-                if (!prep.ok && prep.message) {
-                  setDriveStatus({ kind: "err", text: prep.message });
-                }
-              },
-            }}
-            onBackLocal={onBackLocal}
-          />
-        )}
-      </main>
-
-      <nav className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-lg border-t bg-card/95 backdrop-blur">
-        <div className="grid grid-cols-6">
-          {(
-            [
-              ["home", Home, "Baş"],
-              ["list", List, "Amallar"],
-              ["add", PlusCircle, "Goşmak"],
-              ["debts", HandCoins, "Karz"],
-              ["shopping", ShoppingCart, "Söwda"],
-              ["reports", BarChart3, "Hasabat"],
-            ] as const
-          ).map(([k, Icon, label]) => (
-            <Button
-              variant="ghost"
-              key={k}
-              onClick={() => {
-                if (k === "add") setEditing(null);
-                setTab(k);
-              }}
-              className={`h-auto flex flex-col items-center gap-1 px-0 py-3 text-[10px] font-semibold transition-colors ${
-                tab === k ? "text-primary" : "text-muted-foreground"
-              }`}
-            >
-              <Icon className={k === "add" ? "h-7 w-7" : "h-5 w-5"} />
-              {label}
-            </Button>
-          ))}
-        </div>
-      </nav>
-
-      <DriveSyncConfirmDialog
-        open={Boolean(driveSync.confirmPending)}
-        pending={driveSync.confirmPending}
-        busy={driveSync.confirmBusy}
-        onChangePending={(next) => driveSync.setConfirmPending(next)}
-        onCancel={() => driveSync.setConfirmPending(null)}
-        onConfirm={() => {
-          void driveSync
-            .executeConfirmedDriveAction({
-              getExportJson: () =>
-                buildExportJson({
-                  familyName: family.name,
-                  memberName: me.name,
-                  txs,
-                  cats: catRows,
-                  budgets: bgs,
-                  debts: dbs,
-                  shopping: items,
-                }),
-              onMergePayloads: async (payloads) => {
-                let totalSent = 0;
-                for (const p of payloads) {
-                  const res = await mergeSnapshotToCloud(family.id, userId, me.name, p.txs, p.cats);
-                  totalSent += res.sentTx;
-                  for (const b of p.budgets) {
-                    if (b && b.category && b.monthlyLimit > 0) {
-                      await setBudget(family.id, b.category, b.monthlyLimit);
-                    }
-                  }
-                }
-                return { mergedTxCount: totalSent };
-              },
-            })
-            .then((res) => {
-              setDriveStatus({ kind: res.ok ? "ok" : "err", text: res.message });
             });
         }}
       />
@@ -2257,46 +1804,22 @@ function SettingsView({
   onRemoveBudget,
   onAddCat,
   onRemoveCat,
-  localMode = false,
   syncPanel,
   onUpdateLocalProfile,
-  cloudFileSync,
-  cloudDriveSync,
-  onBackLocal,
 }: {
   family: Family;
   members: Member[];
   budgets: Budget[];
   txs: Tx[];
   cats: Cat[];
-  localMode?: boolean;
-  syncPanel?: ReactNode;
-  onUpdateLocalProfile?: (familyName: string, memberName: string) => void;
-  cloudFileSync?: {
-    onExportShare: () => Promise<"shared" | "downloaded">;
-    onExportDownload: () => void;
-    onImportFile: (file: File) => Promise<string>;
-  };
-  cloudDriveSync?: {
-    connected: boolean;
-    files: Array<{ id: string; name: string; modifiedTime?: string }>;
-    loading: boolean;
-    needsReauth: boolean;
-    status: { kind: "ok" | "err" | "info"; text: string } | null;
-    onConnect: () => Promise<void>;
-    onRefresh: () => Promise<void>;
-    onStartSync: () => Promise<void>;
-    onStartUpload: () => void;
-  };
-  onBackLocal?: () => void;
+  syncPanel: ReactNode;
+  onUpdateLocalProfile: (familyName: string, memberName: string) => void;
   onSetBudget: (category: string, limit: number) => void;
   onRemoveBudget: (id: string) => void;
   onAddCat: (kind: TxType, name: string) => void;
   onRemoveCat: (id: string) => void;
 }) {
   const [settingsTab, setSettingsTab] = useState<"general" | "categories" | "sync">("general");
-  const [cloudSyncSubTab, setCloudSyncSubTab] = useState<"drive" | "file">("drive");
-  const [copied, setCopied] = useState(false);
   const [catKind, setCatKind] = useState<TxType>("expense");
   const [catName, setCatName] = useState("");
   const [catErr, setCatErr] = useState("");
@@ -2307,22 +1830,10 @@ function SettingsView({
   const [localFam, setLocalFam] = useState(family.name);
   const [localMem, setLocalMem] = useState(members[0]?.name ?? "Agza");
   const [profileSaved, setProfileSaved] = useState(false);
-  const [cloudFileMsg, setCloudFileMsg] = useState<string | null>(null);
-  const cloudFileRef = useRef<HTMLInputElement | null>(null);
 
   const catList = activeCategories(cats, catKind);
   const expCats = activeCategories(cats, "expense");
   const bCatSafe = hasCategory(expCats, bCat) ? bCat : expCats[0];
-
-  const copyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(family.joinCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      /* clipboard ýok */
-    }
-  };
 
   const addBudget = () => {
     const a = parseAmount(bAmount);
@@ -2379,55 +1890,32 @@ function SettingsView({
 
       {settingsTab === "general" && (
         <div className="space-y-4">
-          {localMode && onUpdateLocalProfile && (
-            <div className={`${card} space-y-3`}>
-              <h2 className="font-bold">Maşgala we adyňyz</h2>
-              <input
-                className={`${input} py-2 text-sm`}
-                placeholder="Maşgala ady"
-                value={localFam}
-                onChange={(e) => setLocalFam(e.target.value)}
-              />
-              <input
-                className={`${input} py-2 text-sm`}
-                placeholder="Siziň adyňyz"
-                value={localMem}
-                onChange={(e) => setLocalMem(e.target.value)}
-              />
-              <Button
-                variant="outline"
-                className="min-h-[44px] w-full"
-                onClick={() => {
-                  onUpdateLocalProfile(localFam, localMem);
-                  setProfileSaved(true);
-                  setTimeout(() => setProfileSaved(false), 2000);
-                }}
-              >
-                {profileSaved ? "Ýatda saklandy" : "Ýatda sakla"}
-              </Button>
-            </div>
-          )}
-
-          {!localMode && (
-            <div className={`${card} space-y-3`}>
-              <div>
-                <h2 className="font-bold">{family.name} maşgalasy</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Goşulmak kody · Agzalar ({members.length}):{" "}
-                  {members.map((m) => m.name).join(" · ")}
-                </p>
-              </div>
-              <Button
-                variant="ghost"
-                onClick={() => void copyCode()}
-                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-secondary py-3 text-2xl font-extrabold tracking-[0.3em] text-secondary-foreground tabular-nums"
-              >
-                {family.joinCode}{" "}
-                {copied ? <Check className="h-5 w-5 text-income" /> : <Copy className="h-5 w-5" />}
-              </Button>
-              {copied && <p className="text-center text-xs font-semibold text-income">Göçürildi</p>}
-            </div>
-          )}
+          <div className={`${card} space-y-3`}>
+            <h2 className="font-bold">Maşgala we adyňyz</h2>
+            <input
+              className={`${input} py-2 text-sm`}
+              placeholder="Maşgala ady"
+              value={localFam}
+              onChange={(e) => setLocalFam(e.target.value)}
+            />
+            <input
+              className={`${input} py-2 text-sm`}
+              placeholder="Siziň adyňyz"
+              value={localMem}
+              onChange={(e) => setLocalMem(e.target.value)}
+            />
+            <Button
+              variant="outline"
+              className="min-h-[44px] w-full"
+              onClick={() => {
+                onUpdateLocalProfile(localFam, localMem);
+                setProfileSaved(true);
+                setTimeout(() => setProfileSaved(false), 2000);
+              }}
+            >
+              {profileSaved ? "Ýatda saklandy" : "Ýatda sakla"}
+            </Button>
+          </div>
 
           <div className={`${card} space-y-3`}>
             <div>
@@ -2488,30 +1976,12 @@ function SettingsView({
           <div className={`${card} space-y-3`}>
             <h2 className="font-bold">Maglumatlar</h2>
             <p className="text-xs text-muted-foreground">
-              Jemi ýazgy: {txs.length} sany ·{" "}
-              {localMode ? "Şu enjamyň ýadynda saklanýar." : "Bulutda we enjam ýadynda saklanýar."}
+              Jemi ýazgy: {txs.length} sany · Enjamda saklanýar, «Sinhron» arkaly Drive ýa-da
+              beýleki enjamlar bilen deňleşdirilýär.
             </p>
-            <div className="flex flex-col gap-2">
-              {!localMode && onBackLocal && (
-                <Button variant="outline" className="min-h-[44px] w-full" onClick={onBackLocal}>
-                  <RefreshCw className="h-4 w-4" /> Ýerli režime geç
-                </Button>
-              )}
-              {!localMode && (
-                <Button
-                  variant="ghost"
-                  className={`${btnGhost} min-h-[44px]`}
-                  onClick={() => void signOutCloud()}
-                >
-                  <span className="flex items-center justify-center gap-2 text-expense">
-                    <LogOut className="h-4 w-4" /> Hasapdan çykmak
-                  </span>
-                </Button>
-              )}
-              <Button asChild variant="ghost" className="min-h-[40px] w-full text-xs">
-                <Link to="/yukle">Android gurnama gollanmasy</Link>
-              </Button>
-            </div>
+            <Button asChild variant="ghost" className="min-h-[40px] w-full text-xs">
+              <Link to="/yukle">Android gurnama gollanmasy</Link>
+            </Button>
           </div>
         </div>
       )}
@@ -2589,185 +2059,7 @@ function SettingsView({
         </div>
       )}
 
-      {settingsTab === "sync" && (
-        <div className="space-y-4">
-          {syncPanel}
-
-          {!localMode && (cloudDriveSync || cloudFileSync) && (
-            <div className={`${card} space-y-4`}>
-              <div className="grid grid-cols-2 gap-1 rounded-xl bg-secondary p-1" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={cloudSyncSubTab === "drive"}
-                  onClick={() => setCloudSyncSubTab("drive")}
-                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
-                    cloudSyncSubTab === "drive"
-                      ? "bg-card text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  <Cloud className="h-3.5 w-3.5" /> Google Drive
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={cloudSyncSubTab === "file"}
-                  onClick={() => setCloudSyncSubTab("file")}
-                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
-                    cloudSyncSubTab === "file"
-                      ? "bg-card text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  <FolderSync className="h-3.5 w-3.5" /> Faýl (JSON)
-                </button>
-              </div>
-
-              {cloudSyncSubTab === "drive" && cloudDriveSync && (
-                <div className="space-y-3">
-                  <p className="text-xs text-muted-foreground">
-                    Sinhron faýlyny Drive-a ýükläň, okap birleşdiriň we sinhron geçenden soň awtomat
-                    pozdyryň.
-                  </p>
-                  {!cloudDriveSync.connected || cloudDriveSync.needsReauth ? (
-                    <GoogleSignInButton
-                      label="Google Drive bilen birik"
-                      disabled={cloudDriveSync.loading}
-                      onClick={() => void cloudDriveSync.onConnect()}
-                    />
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-muted-foreground">
-                          Drive-daky sinhron faýllary
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-8 px-2 text-xs"
-                          disabled={cloudDriveSync.loading}
-                          onClick={() => void cloudDriveSync.onRefresh()}
-                        >
-                          <RefreshCw
-                            className={`h-3.5 w-3.5 ${cloudDriveSync.loading ? "animate-spin" : ""}`}
-                          />{" "}
-                          Täzele
-                        </Button>
-                      </div>
-                      {cloudDriveSync.loading ? (
-                        <div className="h-10 animate-pulse rounded-xl bg-secondary" />
-                      ) : cloudDriveSync.files.length === 0 ? (
-                        <p className="rounded-xl border border-dashed p-3 text-center text-xs text-muted-foreground">
-                          Google Drive-da häzir sinhron faýly ýok.
-                        </p>
-                      ) : (
-                        <ul className="divide-y rounded-xl border text-xs">
-                          {cloudDriveSync.files.map((f) => (
-                            <li
-                              key={f.id}
-                              className="flex items-center gap-2 px-3 py-2.5 font-medium"
-                            >
-                              <FileJson className="h-4 w-4 shrink-0 text-primary" />
-                              <span className="truncate">{f.name}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      <Button
-                        className="min-h-[44px] w-full"
-                        disabled={cloudDriveSync.loading}
-                        onClick={() => void cloudDriveSync.onStartSync()}
-                      >
-                        <Cloud className="h-4 w-4" />{" "}
-                        {cloudDriveSync.files.length > 0
-                          ? "Drive-dan al · birleşdir · poz"
-                          : "Google Drive sinhrony"}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        className="min-h-[44px] w-full"
-                        disabled={cloudDriveSync.loading}
-                        onClick={cloudDriveSync.onStartUpload}
-                      >
-                        <Upload className="h-4 w-4" /> Drive-a täze sinhron faýlyny goý
-                      </Button>
-                    </div>
-                  )}
-                  {cloudDriveSync.status && (
-                    <p
-                      role="status"
-                      className={`rounded-xl p-3 text-xs font-semibold ${
-                        cloudDriveSync.status.kind === "err"
-                          ? "bg-expense/15 text-expense"
-                          : cloudDriveSync.status.kind === "ok"
-                            ? "bg-income/15 text-income"
-                            : "bg-secondary text-secondary-foreground"
-                      }`}
-                    >
-                      {cloudDriveSync.status.text}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {cloudSyncSubTab === "file" && cloudFileSync && (
-                <div className="space-y-3">
-                  <p className="text-xs text-muted-foreground">
-                    Internetsiz telefonlardan gelen JSON faýly buluda birleşdiriň ýa-da nusga alyň.
-                  </p>
-                  <input
-                    ref={cloudFileRef}
-                    type="file"
-                    accept=".json,application/json"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      e.target.value = "";
-                      if (!f) return;
-                      void cloudFileSync
-                        .onImportFile(f)
-                        .then((msg) => setCloudFileMsg(msg))
-                        .catch(() => setCloudFileMsg("Faýl nädogry ýa-da buluda birleşdirilmedi."));
-                    }}
-                  />
-                  <Button
-                    variant="outline"
-                    className="min-h-[44px] w-full"
-                    onClick={() =>
-                      void cloudFileSync
-                        .onExportShare()
-                        .then((m) =>
-                          setCloudFileMsg(
-                            m === "shared" ? "Faýl paýlaşyldy." : "Faýl telefona ýüklenildi.",
-                          ),
-                        )
-                    }
-                  >
-                    <Send className="h-4 w-4" /> Faýl hökmünde iber
-                  </Button>
-                  <Button
-                    variant="outline"
-                    className="min-h-[44px] w-full"
-                    onClick={cloudFileSync.onExportDownload}
-                  >
-                    <Download className="h-4 w-4" /> Telefona ýükle
-                  </Button>
-                  <Button
-                    className="min-h-[44px] w-full"
-                    onClick={() => cloudFileRef.current?.click()}
-                  >
-                    <Upload className="h-4 w-4" /> Faýly buluda birleşdir
-                  </Button>
-                  {cloudFileMsg && (
-                    <p className="text-xs font-semibold text-primary">{cloudFileMsg}</p>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      {settingsTab === "sync" && <div className="space-y-4">{syncPanel}</div>}
     </div>
   );
 }

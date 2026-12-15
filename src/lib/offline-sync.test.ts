@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildExportJson,
   lanCandidates,
@@ -7,6 +7,7 @@ import {
   mergeTransactions,
   normalizeLanAddress,
   parseImportPayload,
+  shareJsonFile,
 } from "./offline-sync";
 import type { Cat, Tx } from "./finance";
 
@@ -140,5 +141,56 @@ describe("internetsiz we LAN/Faýl sinhron düzgünleri", () => {
     expect(hotCands[0]).toBe("192.168.1.20:8765");
     expect(hotCands).toContain("192.168.43.1:8765");
     expect(hotCands).toContain("192.168.137.1:8765");
+  });
+
+  describe("shareJsonFile", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    it("Quick Share we Telegram üçin ilki text/plain faýly paýlaşýar", async () => {
+      const share = vi.fn().mockResolvedValue(undefined);
+      const canShare = vi.fn(({ files }: { files?: File[] }) => files?.[0]?.type === "text/plain");
+      vi.stubGlobal("navigator", { share, canShare });
+
+      const res = await shareJsonFile("gapjyk-sync.json", '{"app":"gapjyk"}');
+      expect(res).toBe("shared");
+      expect(share).toHaveBeenCalledTimes(1);
+      const arg = share.mock.calls[0]?.[0] as { files: File[] };
+      expect(arg.files[0]?.name).toBe("gapjyk-sync.txt");
+      expect(arg.files[0]?.type).toBe("text/plain");
+    });
+
+    it("ulanyjy paýlaşmagy ýatyrsa cancelled gaýtarýar", async () => {
+      const abortErr = new DOMException("Cancelled", "AbortError");
+      const share = vi.fn().mockRejectedValue(abortErr);
+      vi.stubGlobal("navigator", { share, canShare: () => true });
+
+      const res = await shareJsonFile("gapjyk-sync.json", '{"app":"gapjyk"}');
+      expect(res).toBe("cancelled");
+    });
+
+    it("paýlaşmak petiklenen bolsa awtomat telefona ýükleýär", async () => {
+      const share = vi.fn().mockRejectedValue(new DOMException("Blocked", "NotAllowedError"));
+      vi.stubGlobal("navigator", { share, canShare: () => true });
+      const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:gapjyk-test");
+      const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      const clickSpy = vi.fn();
+      const origCreate = document.createElement.bind(document);
+      vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
+        const el = origCreate(tag);
+        if (tag === "a") {
+          el.click = clickSpy;
+        }
+        return el;
+      });
+
+      const res = await shareJsonFile("gapjyk-sync.json", '{"app":"gapjyk"}');
+      expect(res).toBe("downloaded");
+      expect(createUrl).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeUrl).toHaveBeenCalledWith("blob:gapjyk-test");
+    });
   });
 });

@@ -511,20 +511,31 @@ export function downloadJsonFile(filename: string, content: string): void {
 export async function shareJsonFile(
   filename: string,
   content: string,
-): Promise<"shared" | "downloaded"> {
-  const file = new File([content], filename, { type: "application/json" });
-  if (
-    typeof navigator !== "undefined" &&
-    typeof navigator.share === "function" &&
-    typeof navigator.canShare === "function" &&
-    navigator.canShare({ files: [file] })
-  ) {
-    await navigator.share({
-      title: "Gapjyk sinhron faýly",
-      text: "Beýleki telefonda Gapjyk → Sazlama → Import: faýly birleşdir arkaly açyň.",
-      files: [file],
-    });
-    return "shared";
+): Promise<"shared" | "downloaded" | "cancelled"> {
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    const txtName = filename.replace(/\.json$/i, ".txt");
+    const candidates = [
+      new File([content], txtName, { type: "text/plain" }),
+      new File([content], filename, { type: "application/json" }),
+    ];
+    for (const file of candidates) {
+      const canShareFiles =
+        typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] });
+      if (!canShareFiles) continue;
+      try {
+        await navigator.share({
+          title: "Gapjyk sinhron faýly",
+          text: "Beýleki telefonda Gapjyk → Sazlamalar → Sinhron → Faýl → Faýldan birleşdir arkaly açyň.",
+          files: [file],
+        });
+        return "shared";
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return "cancelled";
+        }
+        // Try next MIME candidate or download fallback
+      }
+    }
   }
   downloadJsonFile(filename, content);
   return "downloaded";
