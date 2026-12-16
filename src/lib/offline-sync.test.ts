@@ -7,7 +7,9 @@ import {
   mergeTransactions,
   normalizeLanAddress,
   parseImportPayload,
+  probeLanServer,
   shareJsonFile,
+  syncOverLan,
 } from "./offline-sync";
 import type { Cat, Tx } from "./finance";
 
@@ -141,6 +143,111 @@ describe("internetsiz we LAN/Faýl sinhron düzgünleri", () => {
     expect(hotCands[0]).toBe("192.168.1.20:8765");
     expect(hotCands).toContain("192.168.43.1:8765");
     expect(hotCands).toContain("192.168.137.1:8765");
+
+    const routerDefaultCands = lanCandidates({
+      ...base,
+      serverAddress: "",
+      wifiOn: true,
+      hotspotOn: false,
+    });
+    expect(routerDefaultCands).toContain("192.168.1.1:8765");
+    expect(routerDefaultCands).toContain("192.168.0.1:8765");
+    expect(routerDefaultCands).toContain("192.168.43.1:8765");
+  });
+
+  describe("LAN auto-sync we probeLanServer", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    it("ikilenji 6 sanly jübütleme kody bolmazdan Hotspot/Router arkaly sinhronlaýar", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            accepted: ["salary"],
+            changes: [],
+            cat: [],
+            family: "Öý",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const base = loadOfflineState();
+      const res = await syncOverLan({
+        ...base,
+        role: "client",
+        wifiOn: true,
+        hotspotOn: true,
+        pairCode: "",
+        serverPairCode: "",
+        serverAddress: "192.168.43.1",
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.sent).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const reqInit = fetchMock.mock.calls[0]?.[1] as { headers?: Record<string, string> };
+      expect(reqInit.headers?.["X-Gapjyk-Token"]).toBeUndefined();
+    });
+
+    it("maşgala goşulma kody bar bolsa ony X-Gapjyk-Token hökmünde iberýär", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            accepted: [],
+            changes: [],
+            cat: [],
+            family: "Öý",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const base = loadOfflineState();
+      const res = await syncOverLan(
+        {
+          ...base,
+          role: "client",
+          wifiOn: false,
+          hotspotOn: true,
+          pairCode: "",
+          serverPairCode: "",
+          serverAddress: "192.168.43.1",
+        },
+        "123456",
+      );
+
+      expect(res.ok).toBe(true);
+      const reqInit = fetchMock.mock.calls[0]?.[1] as { headers?: Record<string, string> };
+      expect(reqInit.headers?.["X-Gapjyk-Token"]).toMatch(/^[a-f0-9]{64}$/);
+    });
+
+    it("probeLanServer /ping jogap berende Baglandy salgysyny gaýtarýar", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(new Response('{"ok":true}', { status: 200 }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const base = loadOfflineState();
+      const probeOk = await probeLanServer({
+        ...base,
+        wifiOn: true,
+        hotspotOn: true,
+        serverAddress: "192.168.1.50",
+      });
+      expect(probeOk).toEqual({ connected: true, addr: "192.168.1.50:8765" });
+
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
+      const probeFail = await probeLanServer({
+        ...base,
+        wifiOn: true,
+        hotspotOn: false,
+        serverAddress: "192.168.1.50",
+      });
+      expect(probeFail).toEqual({ connected: false });
+    });
   });
 
   describe("shareJsonFile", () => {

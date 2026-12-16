@@ -46,8 +46,10 @@ class Repo(ctx: Context, val db: Db = Db.get(ctx)) {
     fun shownPairCode(): String? = db.setting("server_pair_shown")
     fun hidePairCode() = db.setSetting("server_pair_shown", null)
     fun checkToken(token: String?): Boolean {
-        val h = db.setting("server_pair_hash") ?: return false
-        return token != null && token == h
+        if (db.setting("require_lan_code") != "1") return true
+        val serverHash = db.setting("server_pair_hash")
+        val cloudHash = CloudSync.joinCode(this)?.let { sha256("gapjyk:$it") }
+        return token != null && (token == serverHash || token == cloudHash)
     }
 
     @Synchronized
@@ -195,23 +197,43 @@ object SyncClient {
             gatewayIp(repo.appCtx), repo.db.setting("last_address"))
     }
 
+    fun probe(repo: Repo): String? {
+        for (addr in candidates(repo)) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("http://${SyncRules.normalize(addr)}/ping")
+                conn = ((wifiNetwork(repo.appCtx)?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 1400; readTimeout = 1400
+                }
+                if (conn.responseCode == 200) return addr
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
     private fun syncTo(repo: Repo, addr: String): Result {
         val pending = repo.db.pending()
         // Full LAN snapshot also recovers after changing server or restoring its backup.
         val since = 0L
         val body = JSONObject().put("since", since).put("changes", JSONArray().apply { pending.forEach { put(it.toJson()) } })
             .put("cat", JSONArray().apply { repo.db.allCategories().forEach { put(it.toJson()) } })
+        val effectiveCode = repo.pairCode.ifBlank { CloudSync.joinCode(repo).orEmpty() }
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://${SyncRules.normalize(addr)}/sync")
             conn = ((wifiNetwork(repo.appCtx)?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
                 requestMethod = "POST"; connectTimeout = 2500; readTimeout = 8000; doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("X-Gapjyk-Token", sha256("gapjyk:${repo.pairCode}"))
+                if (effectiveCode.isNotBlank()) {
+                    setRequestProperty("X-Gapjyk-Token", sha256("gapjyk:$effectiveCode"))
+                }
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
-            if (code == 401) return Result.Fail("Jübütleme kody nädogry")
+            if (code == 401) return Result.Fail("Serwer baglanyşyk rugsadyny ret etdi")
             if (code != 200) return Result.Fail("Serwer ýalňyşlygy: $code")
             val res = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             res.optJSONArray("cat")?.let { cats ->

@@ -49,6 +49,10 @@ export interface SyncPanelProps {
   onExportShare: () => Promise<void>;
   onExportDownload: () => void;
   onImportFile: (file: File) => Promise<void>;
+  lanConnected?: boolean;
+  lanConnectedAddr?: string | null;
+  lanConnectGuide?: "hotspot" | "router" | null;
+  onConnectLanNetwork?: (kind: "hotspot" | "router") => void;
 }
 
 function fmtTime(ms: number | string | null | undefined): string {
@@ -88,6 +92,10 @@ export function ApkSyncPreview({
   onExportShare,
   onExportDownload,
   onImportFile,
+  lanConnected = false,
+  lanConnectedAddr,
+  lanConnectGuide,
+  onConnectLanNetwork,
 }: SyncPanelProps) {
   const [subTab, setSubTab] = useState<SyncSubTab>("drive");
   const [hidden, setHidden] = useState(false);
@@ -160,7 +168,7 @@ export function ApkSyncPreview({
                 <p className="text-xs leading-relaxed text-muted-foreground">
                   {driveNeedsReauth
                     ? "Google Drive rugsat möhleti gutardy. Dowam etmek üçin täzeden birikdiriň."
-                    : "Sinhron faýlyny Drive-a ýükläň, beýleki enjamda okaň we sinhron geçenden soň awtomat pozdyryň."}
+                    : "Drive bilen sinhronlamak üçin 1-nji we 2-nji telefonda şol bir Google hasaby açyk bolmaly. Dürli hasaplarda bolsa aşakdaky 6 sanly Maşgala bulutyny ýa-da Hotspot ulanyň."}
                 </p>
                 <GoogleSignInButton
                   label="Google Drive bilen birik"
@@ -170,6 +178,10 @@ export function ApkSyncPreview({
               </div>
             ) : (
               <div className="space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  Drive bilen işlemek üçin beýleki telefonda hem şol bir Google hasabyny (
+                  <span className="font-semibold text-foreground">{cloudUserEmail}</span>) açyň.
+                </p>
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-muted-foreground">
                     Drive-daky sinhron faýllary
@@ -389,18 +401,18 @@ export function ApkSyncPreview({
                 <Button
                   variant={state.role === "server" ? "default" : "outline"}
                   aria-pressed={state.role === "server"}
-                  className="min-h-[44px]"
+                  className="min-h-[44px] text-xs"
                   onClick={() => onUpdateState((prev) => ({ ...prev, role: "server" }))}
                 >
-                  A — Serwer
+                  1-nji telefon (Serwer)
                 </Button>
                 <Button
                   variant={state.role === "client" ? "default" : "outline"}
                   aria-pressed={state.role === "client"}
-                  className="min-h-[44px]"
+                  className="min-h-[44px] text-xs"
                   onClick={() => onUpdateState((prev) => ({ ...prev, role: "client" }))}
                 >
-                  B — Birikýän
+                  2-nji telefon (Birikýän)
                 </Button>
               </div>
             </div>
@@ -441,6 +453,51 @@ export function ApkSyncPreview({
               </label>
             </div>
 
+            {onConnectLanNetwork && (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-[44px] text-xs"
+                    onClick={() => onConnectLanNetwork("hotspot")}
+                  >
+                    <Smartphone className="h-4 w-4 text-primary" /> Hotspota baglan
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-[44px] text-xs"
+                    onClick={() => onConnectLanNetwork("router")}
+                  >
+                    <Wifi className="h-4 w-4 text-primary" /> Routere baglan
+                  </Button>
+                </div>
+
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-muted-foreground">Baglanyşyk ýagdaýy:</span>
+                  {lanConnected ? (
+                    <span className="inline-flex items-center gap-1 font-bold text-income">
+                      <Check className="h-3.5 w-3.5" /> Baglandy
+                      {lanConnectedAddr ? ` · ${lanConnectedAddr}` : ""}
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-muted-foreground">
+                      {state.wifiOn || state.hotspotOn ? "Garaşylýar" : "Saýlanmadyk"}
+                    </span>
+                  )}
+                </div>
+
+                {lanConnectGuide && !lanConnected && (
+                  <p className="rounded-xl bg-secondary p-3 text-xs leading-relaxed text-secondary-foreground">
+                    {lanConnectGuide === "hotspot"
+                      ? "Telefonyň Sazlamalar → Wi-Fi bölüminden beýleki telefonyň Hotspotyna baglanyň. Baglananyňyzdan soň bu ýere dolanyň — «Baglandy» diýlip awtomat sinhron ediler."
+                      : "Telefonyň Sazlamalar → Wi-Fi bölüminden routeriňize baglanyň. Baglananyňyzdan soň bu ýere dolanyň — «Baglandy» diýlip awtomat sinhron ediler."}
+                  </p>
+                )}
+              </div>
+            )}
+
             {state.role === "server" ? (
               <div className="space-y-3">
                 <label className="flex min-h-[44px] items-center justify-between text-sm font-medium">
@@ -457,7 +514,7 @@ export function ApkSyncPreview({
                   />
                 </label>
                 <div className="rounded-xl bg-secondary p-3">
-                  <div className="text-xs text-muted-foreground">Jübütleme kody</div>
+                  <div className="text-xs text-muted-foreground">Jübütleme kody (islege görä)</div>
                   <div className="mt-0.5 text-xl font-extrabold tracking-widest tabular-nums">
                     {hidden ? "••••••" : state.serverPairCode}
                   </div>
@@ -485,32 +542,20 @@ export function ApkSyncPreview({
             ) : (
               <div className="space-y-3">
                 <label className="block text-xs font-semibold text-muted-foreground">
-                  Serwer salgysy
+                  Serwer salgysy (islege görä)
                   <input
                     className={field}
-                    placeholder="192.168.1.20:8765 (hotspotda boş goýuň)"
+                    placeholder="Hotspot üçin boş goýuň ýa-da 192.168.1.20"
                     value={state.serverAddress}
                     onChange={(e) =>
                       onUpdateState((prev) => ({ ...prev, serverAddress: e.target.value }))
                     }
                   />
                 </label>
-                <label className="block text-xs font-semibold text-muted-foreground">
-                  Jübütleme kody
-                  <input
-                    className={field}
-                    inputMode="numeric"
-                    maxLength={6}
-                    placeholder="6 sanly kod"
-                    value={state.pairCode}
-                    onChange={(e) =>
-                      onUpdateState((prev) => ({
-                        ...prev,
-                        pairCode: e.target.value.replace(/\D/g, ""),
-                      }))
-                    }
-                  />
-                </label>
+                <p className="text-xs text-muted-foreground">
+                  Hotspot ýa-da Routere baglanan bolsaňyz, täzeden kod ýazmak gerek däl — göni
+                  sinhronlaşýar.
+                </p>
                 <div className="text-xs text-muted-foreground">
                   Soňky Wi-Fi / Hotspot sinhrony: {fmtTime(state.lastSync)}
                 </div>
@@ -520,7 +565,7 @@ export function ApkSyncPreview({
                   onClick={() => void onSyncNow()}
                 >
                   <RefreshCw className={syncing ? "animate-spin" : ""} />{" "}
-                  {syncing ? "Sinhronlaşýar…" : "Birik we sinhronla"}
+                  {syncing ? "Sinhronlaşýar…" : "Sinhronla"}
                 </Button>
               </div>
             )}

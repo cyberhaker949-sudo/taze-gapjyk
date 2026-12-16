@@ -8,9 +8,11 @@ object SyncRules {
     fun candidates(address: String, wifi: Boolean, hotspot: Boolean, gateway: String?, last: String?): List<String> {
         val values = linkedSetOf<String>()
         if ((wifi || hotspot) && address.isNotBlank()) values.add(normalize(address))
-        if (hotspot) {
+        if (wifi || hotspot) {
             gateway?.takeIf { it.isNotBlank() }?.let { values.add(normalize(it)) }
             last?.takeIf { it.isNotBlank() }?.let { values.add(normalize(it)) }
+        }
+        if (hotspot || (wifi && address.isBlank())) {
             values.add(normalize("192.168.43.1"))
         }
         return values.toList()

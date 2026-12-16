@@ -12,6 +12,7 @@ import {
 export type SyncRole = "server" | "client";
 
 export interface OfflineState {
+  setupDone: boolean;
   familyName: string;
   memberName: string;
   role: SyncRole;
@@ -59,6 +60,7 @@ function defaultCats(): Cat[] {
 function createInitialState(): OfflineState {
   const randomCode = String(Math.floor(100000 + Math.random() * 900000));
   return {
+    setupDone: false,
     familyName: "Gapjyk",
     memberName: "Merdan",
     role: "server",
@@ -129,6 +131,7 @@ export function loadOfflineState(): OfflineState {
     return {
       ...base,
       ...parsed,
+      setupDone: parsed.setupDone === true,
       txs: Array.isArray(parsed.txs) ? parsed.txs : base.txs,
       cats: Array.isArray(parsed.cats) && parsed.cats.length > 0 ? parsed.cats : base.cats,
       budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
@@ -246,6 +249,10 @@ export function lanCandidates(state: OfflineState): string[] {
     out.add("192.168.43.1:8765");
     out.add("192.168.137.1:8765");
     out.add("192.168.1.1:8765");
+  } else if (state.wifiOn && !normalized) {
+    out.add("192.168.1.1:8765");
+    out.add("192.168.0.1:8765");
+    out.add("192.168.43.1:8765");
   }
   return [...out];
 }
@@ -302,26 +309,45 @@ export interface LanSyncResult {
   nextState?: OfflineState;
 }
 
-export async function syncOverLan(state: OfflineState): Promise<LanSyncResult> {
+export async function probeLanServer(
+  state: OfflineState,
+): Promise<{ connected: boolean; addr?: string }> {
+  const candidates = lanCandidates(state);
+  for (const addr of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1400);
+    try {
+      const res = await fetch(`http://${addr}/ping`, {
+        method: "GET",
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        return { connected: true, addr };
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  return { connected: false };
+}
+
+export async function syncOverLan(
+  state: OfflineState,
+  fallbackJoinCode?: string,
+): Promise<LanSyncResult> {
   const candidates = lanCandidates(state);
   if (candidates.length === 0) {
     return {
       ok: false,
       received: 0,
       sent: 0,
-      message: "Serwer salgysy girizilmedik (mysal: 192.168.1.20:8765) ýa-da Hotspot açylmadyk.",
-    };
-  }
-  if (!state.pairCode || state.pairCode.length !== 6) {
-    return {
-      ok: false,
-      received: 0,
-      sent: 0,
-      message: "6 sanly jübütleme kody girizilmedik.",
+      message: "Hotspot ýa-da Wi-Fi açylmadyk.",
     };
   }
 
-  const token = await sha256Hex(`gapjyk:${state.pairCode}`);
+  const effectiveCode = (state.pairCode || fallbackJoinCode || state.serverPairCode || "").trim();
+  const token = effectiveCode ? await sha256Hex(`gapjyk:${effectiveCode}`) : "";
   const payload = JSON.stringify({
     since: 0,
     changes: state.txs.map((t) => ({
@@ -348,24 +374,30 @@ export async function syncOverLan(state: OfflineState): Promise<LanSyncResult> {
   });
 
   const isHttpsPage = typeof window !== "undefined" && window.location.protocol === "https:";
-  let lastMessage = "Serwere birigip bolmady.";
+  let lastMessage = "Serwere baglanyp bolmady.";
 
   for (const addr of candidates) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
     try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json; charset=utf-8",
+      };
+      if (token) headers["X-Gapjyk-Token"] = token;
       const res = await fetch(`http://${addr}/sync`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "X-Gapjyk-Token": token,
-        },
+        headers,
         body: payload,
         signal: controller.signal,
       });
       clearTimeout(timer);
       if (res.status === 401) {
-        return { ok: false, received: 0, sent: 0, message: "Jübütleme kody nädogry (401)." };
+        return {
+          ok: false,
+          received: 0,
+          sent: 0,
+          message: "Serwer baglanyşyk rugsadyny ret etdi (401).",
+        };
       }
       if (!res.ok) {
         lastMessage = `Serwer ýalňyşlygy: ${res.status}`;
@@ -400,13 +432,13 @@ export async function syncOverLan(state: OfflineState): Promise<LanSyncResult> {
         received: txMerged.changed,
         sent,
         nextState,
-        message: `Wi-Fi / Hotspot sinhrony tamamlandy (${addr}): ${txMerged.changed} alyndy, ${sent} iberildi.`,
+        message: `Baglandy (${addr}): ${txMerged.changed} alyndy, ${sent} iberildi.`,
       };
     } catch {
       clearTimeout(timer);
       lastMessage = isHttpsPage
-        ? `Brauzer HTTPS sahypadan ýerli HTTP (${addr}) salgysyna rugsat bermeýär. Telefonlar arasynda internetsiz geçirmek üçin «Faýl arkaly sinhron» ulanyň ýa-da Android APK-ny gurnaň.`
-        : `${addr} salgysyna birigip bolmady — iki telefonyň hem şol bir Wi-Fi ýa-da Hotspotdadygyny barlaň.`;
+        ? `Brauzer HTTPS sahypadan ýerli HTTP (${addr}) salgysyna rugsat bermeýär. Telefonlar arasynda internetsiz geçirmek üçin Android APK-ny gurnaň ýa-da «Faýl» bölüminden Paýlaş ulanyň.`
+        : `${addr} salgysyna baglanyp bolmady — iki telefonyň hem şol bir Wi-Fi ýa-da Hotspotdadygyny barlaň.`;
     }
   }
 

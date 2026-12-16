@@ -2,6 +2,10 @@ package tm.gapjyk
 
 import android.Manifest
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,11 +37,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -96,6 +103,10 @@ fun GapjykApp(repo: Repo) {
         return
     }
 
+    var wifiConnected by remember { mutableStateOf(wifiNetwork(ctx) != null) }
+    var wasWifiConnected by remember { mutableStateOf(wifiConnected) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val doSync: () -> Unit = {
         if (!syncing) scope.launch {
             syncing = true
@@ -104,6 +115,44 @@ fun GapjykApp(repo: Repo) {
             syncMsg = when (r) { is SyncClient.Result.Ok -> null; is SyncClient.Result.Fail -> r.message }
             syncing = false
             family = repo.db.familyName(); refresh()
+        }
+    }
+
+    DisposableEffect(ctx, lifecycleOwner) {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                wifiConnected = wifiNetwork(ctx) != null
+                if (wifiConnected && !wasWifiConnected) {
+                    wasWifiConnected = true
+                    doSync()
+                }
+            }
+            override fun onLost(network: Network) {
+                wifiConnected = wifiNetwork(ctx) != null
+                if (!wifiConnected) wasWifiConnected = false
+            }
+        }
+        try {
+            val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            cm.registerNetworkCallback(req, callback)
+        } catch (_: Exception) {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowConnected = wifiNetwork(ctx) != null
+                wifiConnected = nowConnected
+                if (nowConnected && !wasWifiConnected) {
+                    wasWifiConnected = true
+                    doSync()
+                } else if (nowConnected && (repo.wifiOn || repo.hotspotOn)) {
+                    doSync()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
     // Açylanda we her 15 sekuntda: B telefon sinhronlaşýar, A telefon täze gelen ýazgylary görkezýär.
@@ -146,7 +195,7 @@ fun GapjykApp(repo: Repo) {
                     Toast.makeText(ctx, "Ýatda saklandy", Toast.LENGTH_SHORT).show()
                 }
                 Tab.Reports -> ReportsScreen(txs)
-                Tab.Settings -> SettingsScreen(repo, pendingCount, syncMsg, doSync) { family = repo.db.familyName(); refresh() }
+                Tab.Settings -> SettingsScreen(repo, pendingCount, syncMsg, wifiConnected, doSync) { family = repo.db.familyName(); refresh() }
             }
         }
     }
@@ -158,7 +207,6 @@ fun SetupScreen(repo: Repo, onDone: () -> Unit) {
     var fam by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var role by remember { mutableStateOf("server") }
-    var addr by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -173,49 +221,67 @@ fun SetupScreen(repo: Repo, onDone: () -> Unit) {
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Gapjyk", fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, color = DarkGreen)
-                Text("Bu telefon näme bolmaly?", color = Muted)
+                Text("Bu telefon haýsy?", color = Muted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = role == "server", onClick = { role = "server" }, label = { Text("A: Serwer") })
-                    FilterChip(selected = role == "client", onClick = { role = "client" }, label = { Text("B: Birikýän") })
+                    FilterChip(selected = role == "server", onClick = { role = "server"; err = null }, label = { Text("1-nji telefon") })
+                    FilterChip(selected = role == "client", onClick = { role = "client"; err = null }, label = { Text("2-nji telefon") })
                 }
-                OutlinedTextField(name, { name = it }, label = { Text("Siziň adyňyz") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (role == "server") {
                     OutlinedTextField(fam, { fam = it }, label = { Text("Maşgala ady") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(name, { name = it }, label = { Text("Siziň adyňyz") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 } else {
-                    OutlinedTextField(addr, { addr = it }, label = { Text("Serwer salgysy (hotspot üçin boş goýuň)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(code, { v -> code = v.filter { it.isDigit() }.take(6) }, label = { Text("Jübütleme kody (6 san)") },
-                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        code,
+                        { v -> code = v.filter { it.isDigit() }.take(6) },
+                        label = { Text("1-nji telefonyň 6 sanly kody") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Diňe 6 sanly jübütleme kody gerek — başga hiç zat gerek däl.", fontSize = 12.sp, color = Muted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            try { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                            catch (_: Exception) { try { ctx.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) } catch (_: Exception) {} }
+                        }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                            Text("Hotspota baglan", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(onClick = {
+                            try { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                            catch (_: Exception) { try { ctx.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) } catch (_: Exception) {} }
+                        }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                            Text("Routere baglan", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
                 err?.let { Text(it, color = ExpenseC) }
                 Button(
-                    enabled = !busy && name.isNotBlank() && (if (role == "server") fam.isNotBlank() else code.length == 6),
+                    enabled = !busy && (if (role == "server") fam.isNotBlank() && name.isNotBlank() else code.length == 6),
                     onClick = {
-                        repo.member = name.trim(); repo.role = role
+                        repo.role = role
                         if (role == "server") {
+                            repo.member = name.trim()
                             repo.db.createFamily(fam.trim(), name.trim())
                             repo.newServerPairCode()
                             repo.db.setSetting("server_on", "1")
                             ServerService.start(ctx)
                             onDone()
                         } else {
-                            repo.serverAddress = addr; repo.pairCode = code
-                            repo.wifiOn = addr.isNotBlank(); repo.hotspotOn = true
+                            val cleanMem = name.trim().ifBlank { "2-nji telefon" }
+                            repo.member = cleanMem
+                            repo.pairCode = code
+                            repo.wifiOn = true; repo.hotspotOn = true
                             busy = true; err = null
                             scope.launch {
-                                val r = withContext(Dispatchers.IO) { SyncClient.sync(repo) }
+                                withContext(Dispatchers.IO) { SyncClient.sync(repo) }
                                 busy = false
-                                when (r) {
-                                    is SyncClient.Result.Ok -> {
-                                        if (repo.db.familyName() == null) repo.db.createFamily("Maşgala", name.trim())
-                                        onDone()
-                                    }
-                                    is SyncClient.Result.Fail -> err = r.message
-                                }
+                                if (repo.db.familyName() == null) repo.db.createFamily("Maşgala", cleanMem)
+                                onDone()
                             }
                         }
                     },
                     modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp),
-                ) { Text(if (busy) "Birikýär..." else "Başlamak", fontWeight = FontWeight.Bold) }
+                ) { Text(if (busy) "Birikýär..." else "Makulla we içine gir", fontWeight = FontWeight.Bold) }
             }
         }
     }
@@ -552,7 +618,7 @@ fun Bars(rows: List<Pair<String, Long>>, color: Color) {
 
 // ---------- Sazlamalar ----------
 @Composable
-fun SettingsScreen(repo: Repo, pending: Int, syncMsg: String?, doSync: () -> Unit, onChanged: () -> Unit) {
+fun SettingsScreen(repo: Repo, pending: Int, syncMsg: String?, wifiConnected: Boolean, doSync: () -> Unit, onChanged: () -> Unit) {
     val ctx = LocalContext.current
     val running by ServerService.running.collectAsState()
     val address by ServerService.address.collectAsState()
@@ -650,7 +716,7 @@ fun SettingsScreen(repo: Repo, pending: Int, syncMsg: String?, doSync: () -> Uni
             }
         }
 
-        SyncModesCard(repo, syncMsg, doSync)
+        SyncModesCard(repo, syncMsg, wifiConnected, doSync)
 
         WhiteCard {
             Text("Kategoriýalar", fontWeight = FontWeight.Bold)
@@ -698,14 +764,12 @@ fun SettingsScreen(repo: Repo, pending: Int, syncMsg: String?, doSync: () -> Uni
             WhiteCard {
                 Text("Serwere birikmek", fontWeight = FontWeight.Bold)
                 OutlinedTextField(addr, { addr = it }, label = { Text("Serwer salgysy") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(code, { v -> code = v.filter { it.isDigit() }.take(6) }, label = { Text("Jübütleme kody") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
-                Text("Ýagdaýy: " + (syncMsg ?: if (lastSync != null) "birikdi" else "heniz sinhronlaşmadyk") + " · $pending ýazgy garaşýar", fontSize = 13.sp,
-                    color = if (syncMsg == null) IncomeC else ExpenseC)
+                Text("Ýagdaýy: " + (syncMsg ?: if (lastSync != null || wifiConnected) "Baglandy" else "Garaşylýar") + " · $pending ýazgy garaşýar", fontSize = 13.sp,
+                    color = if (syncMsg == null && (lastSync != null || wifiConnected)) IncomeC else ExpenseC)
                 Text("Soňky sinhronlaşma: " + (lastSync?.let { dateTimeFmt.format(Date(it)) } ?: "ýok"), fontSize = 12.sp, color = Muted)
                 Text("Fonda: programma ýapyk wagty hem her 15 minutda awtomat sinhronlaşmaga synanyşar.", fontSize = 12.sp, color = Muted)
-                Text("A telefonyň hotspotyna birigiň; onuň Sazlama bölümindäki salgyny we 6 sanly kody giriziň. Salgy boş bolsa hotspotyň hakyky salgysy gözlenýär.", fontSize = 12.sp, color = Muted)
-                Button(onClick = { repo.serverAddress = addr; repo.pairCode = code; repo.hotspotOn = true; doSync() },
+                Text("Hotspota ýa-da routere baglanan bolsaňyz täzeden kod gerek däl — salgy boş bolsa awtomat gözlenýär.", fontSize = 12.sp, color = Muted)
+                Button(onClick = { repo.serverAddress = addr; repo.wifiOn = true; repo.hotspotOn = true; doSync() },
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                     Icon(Icons.Default.Sync, contentDescription = null); Spacer(Modifier.width(6.dp)); Text("Ýatda sakla we sinhronla")
                 }
@@ -790,7 +854,7 @@ fun SettingsScreen(repo: Repo, pending: Int, syncMsg: String?, doSync: () -> Uni
 
 // ---------- Sinhron usullary ----------
 @Composable
-fun SyncModesCard(repo: Repo, syncMsg: String?, doSync: () -> Unit) {
+fun SyncModesCard(repo: Repo, syncMsg: String?, wifiConnected: Boolean, doSync: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var cloud by remember { mutableStateOf(repo.cloudOn) }
@@ -804,8 +868,25 @@ fun SyncModesCard(repo: Repo, syncMsg: String?, doSync: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
     var okMsg by remember { mutableStateOf<String?>(null) }
+    var lanProbeAddr by remember { mutableStateOf<String?>(null) }
     val cloudLast = remember(syncMsg, busy) { repo.db.setting("cloud_last")?.toLongOrNull() }
     val shownJoinCode = remember(syncMsg, busy) { CloudSync.joinCode(repo) }
+
+    LaunchedEffect(wifiConnected, wifi, hot) {
+        lanProbeAddr = if (wifi || hot) withContext(Dispatchers.IO) { SyncClient.probe(repo) } else null
+    }
+    val lanConnected = wifiConnected && (lanProbeAddr != null || syncMsg == null || repo.role == "server")
+
+    val openWifiPicker: (Boolean) -> Unit = { isHotspot ->
+        if (isHotspot) { hot = true; repo.hotspotOn = true }
+        else { wifi = true; repo.wifiOn = true }
+        try {
+            ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+        } catch (_: Exception) {
+            try { ctx.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+            catch (_: Exception) { Toast.makeText(ctx, "Wi-Fi sazlamalary açylmady", Toast.LENGTH_SHORT).show() }
+        }
+    }
 
     WhiteCard {
         Text("Sinhron usullary", fontWeight = FontWeight.Bold)
@@ -871,17 +952,33 @@ fun SyncModesCard(repo: Repo, syncMsg: String?, doSync: () -> Unit) {
             okMsg?.let { Text(it, color = IncomeC, fontSize = 13.sp) }
         }
 
-        ModeRow("📶 Router Wi-Fi", if (repo.role == "server") "Bu telefon öý Wi-Fi-da serwer" else "A telefonyň IP salgysy bilen", wifi) {
+        ModeRow("📶 Router Wi-Fi", if (repo.role == "server") "Bu telefon öý Wi-Fi-da serwer" else "Öý routere baglananda awtomat sinhron", wifi) {
             wifi = it; repo.wifiOn = it
         }
         ModeRow("📱 Hotspot", if (repo.role == "server") "Bu telefonda hotspot açyň — beýlekiler awtomat tapar"
-            else "A telefonyň hotspotyna birigiň — hakyky salgy gözlenýär", hot) {
+            else "A telefonyň hotspotyna birigende awtomat sinhron", hot) {
             hot = it; repo.hotspotOn = it
             if (it && repo.role == "server") {
                 repo.db.setSetting("server_on", "1")
                 if (repo.shownPairCode() == null) repo.newServerPairCode()
                 ServerService.start(ctx)
             }
+        }
+        if (repo.role == "client") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { openWifiPicker(true) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                    Text("Hotspota baglan", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(onClick = { openWifiPicker(false) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                    Text("Routere baglan", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Text(
+                "Baglanyşyk ýagdaýy: " + if (lanConnected) "Baglandy" + (lanProbeAddr?.let { " ($it)" } ?: "") else "Garaşylýar",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (lanConnected) IncomeC else WarnC
+            )
         }
         if (repo.role == "server" && (wifi || hot)) Text("Router ýa-da hotspot üçin aşakdaky “Ýerli serwer” açyk bolmaly.", fontSize = 12.sp, color = WarnC)
         if (repo.role == "server" && hot) TextButton(onClick = {

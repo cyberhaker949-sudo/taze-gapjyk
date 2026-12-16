@@ -207,14 +207,21 @@ export function useFamily(userId: string | undefined, authReady: boolean) {
   return { data, isLoading, error };
 }
 
-export async function createFamily(name: string, displayName: string): Promise<string> {
+export async function createFamily(
+  name: string,
+  displayName: string,
+  preferredCode?: string,
+): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error("not_authenticated");
 
   const familyId = crypto.randomUUID();
   let code = "";
-  for (let i = 0; i < 6; i++) {
-    const candidate = String(Math.floor(100000 + Math.random() * 900000));
+  const candidates = [
+    ...(preferredCode && /^\d{6}$/.test(preferredCode.trim()) ? [preferredCode.trim()] : []),
+    ...Array.from({ length: 6 }, () => String(Math.floor(100000 + Math.random() * 900000))),
+  ];
+  for (const candidate of candidates) {
     try {
       const existing = await getDoc(doc(db, "joinCodes", candidate));
       if (!existing.exists()) {

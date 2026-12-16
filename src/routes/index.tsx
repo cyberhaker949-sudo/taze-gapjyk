@@ -14,6 +14,7 @@ import {
   ArrowUpRight,
   BarChart3,
   Check,
+  Copy,
   Download,
   HandCoins,
   Home,
@@ -21,10 +22,13 @@ import {
   Pencil,
   Plus,
   PlusCircle,
+  RefreshCw,
   Settings,
   ShoppingCart,
+  Smartphone,
   Trash2,
   Upload,
+  Wifi,
   X,
 } from "lucide-react";
 import * as XLSX from "xlsx";
@@ -69,6 +73,7 @@ import {
   mergeCategories,
   mergeTransactions,
   parseImportPayload,
+  probeLanServer,
   saveOfflineState,
   shareJsonFile,
   subscribeOfflineTabs,
@@ -77,6 +82,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { ApkSyncPreview } from "@/components/apk-sync-preview";
 import { DriveSyncConfirmDialog } from "@/components/drive-sync-confirm-dialog";
+import { GoogleSignInButton } from "@/components/google-sign-in-button";
 import { type ParsedSyncPayload, useGoogleDriveSync } from "@/hooks/use-drive-sync";
 
 export const Route = createFileRoute("/")({
@@ -109,7 +115,7 @@ const btn =
 const btnGhost =
   "w-full rounded-xl border bg-card px-4 py-3 font-semibold active:scale-[.98] transition";
 
-type Tab = "home" | "list" | "add" | "debts" | "shopping" | "reports" | "settings";
+type Tab = "home" | "list" | "add" | "debts" | "shopping" | "reports" | "settings" | "phone";
 
 class AppErrorBoundary extends Component<
   { children: ReactNode },
@@ -187,9 +193,14 @@ function GapjykApp() {
     kind: "ok" | "err" | "info";
     text: string;
   } | null>(null);
+  const [lanConnected, setLanConnected] = useState(false);
+  const [lanConnectedAddr, setLanConnectedAddr] = useState<string | null>(null);
+  const [lanConnectGuide, setLanConnectGuide] = useState<"hotspot" | "router" | null>(null);
   const driveSync = useGoogleDriveSync(Boolean(cloudUser));
   const familyQuery = useFamily(cloudUser?.uid ?? "", Boolean(authReady && cloudUser));
   const syncedFamilyRef = useRef<string | null>(null);
+  const autoCloudJoinedRef = useRef(false);
+  const autoLanSyncedRef = useRef(false);
 
   useEffect(() => {
     setState(loadOfflineState());
@@ -242,9 +253,41 @@ function GapjykApp() {
   }, [activeCloudFamily?.members, member, visibleTxs]);
 
   useEffect(() => {
-    const famId = activeCloudFamily?.family.id;
-    if (!famId || !online || syncedFamilyRef.current === famId) return;
-    syncedFamilyRef.current = famId;
+    const fam = activeCloudFamily?.family;
+    if (!fam) {
+      if (
+        authReady &&
+        cloudUser &&
+        online &&
+        !familyQuery.isLoading &&
+        state.setupDone &&
+        !autoCloudJoinedRef.current
+      ) {
+        autoCloudJoinedRef.current = true;
+        if (state.role === "client" && /^\d{6}$/.test(state.pairCode)) {
+          void joinFamily(state.pairCode, state.memberName || "2-nji telefon").catch(() => {});
+        } else if (state.role === "server" && state.familyName.trim()) {
+          void createFamily(
+            state.familyName,
+            state.memberName || "1-nji telefon",
+            state.serverPairCode,
+          ).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (
+      fam.joinCode &&
+      (state.pairCode !== fam.joinCode || state.serverPairCode !== fam.joinCode)
+    ) {
+      updateState((prev) => ({
+        ...prev,
+        pairCode: prev.pairCode || fam.joinCode,
+        serverPairCode: fam.joinCode,
+      }));
+    }
+    if (!online || syncedFamilyRef.current === fam.id) return;
+    syncedFamilyRef.current = fam.id;
     const snap = loadOfflineState();
     void syncOfflineSnapshotWithCloud(snap.txs, snap.cats, snap.memberName).then((res) => {
       if (!res.ok) return;
@@ -256,7 +299,20 @@ function GapjykApp() {
         lastCloudSync: Date.now(),
       }));
     });
-  }, [activeCloudFamily?.family.id, online, updateState]);
+  }, [
+    activeCloudFamily?.family,
+    authReady,
+    cloudUser,
+    familyQuery.isLoading,
+    online,
+    state.familyName,
+    state.memberName,
+    state.pairCode,
+    state.role,
+    state.serverPairCode,
+    state.setupDone,
+    updateState,
+  ]);
 
   const addCat = (kind: TxType, name: string) => {
     const clean = name.trim();
@@ -362,7 +418,7 @@ function GapjykApp() {
 
   const handleCreateCloudFamily = async (familyName: string, memberName: string) => {
     try {
-      await createFamily(familyName, memberName);
+      await createFamily(familyName, memberName, state.serverPairCode);
       const res = await syncOfflineSnapshotWithCloud(state.txs, state.cats, memberName);
       if (res.ok) {
         updateState((prev) => ({
@@ -413,43 +469,120 @@ function GapjykApp() {
     setSyncStatus({ kind: "info", text: "Google hasabyndan çykyldy." });
   };
 
-  const handleSyncNow = async () => {
-    if (syncing) return;
-    setSyncing(true);
-    setSyncStatus({ kind: "info", text: "Sinhronlaşýar…" });
-    try {
-      const notes: string[] = [];
-      let hasError = false;
+  const handleSyncNow = useCallback(
+    async (overrideState?: OfflineState) => {
+      if (syncing) return;
+      const cur = overrideState ?? state;
+      setSyncing(true);
+      setSyncStatus({ kind: "info", text: "Sinhronlaşýar…" });
+      try {
+        const notes: string[] = [];
+        let hasError = false;
 
-      if (state.wifiOn || state.hotspotOn) {
-        if (state.role === "client") {
-          const lanRes = await syncOverLan(state);
-          if (lanRes.ok && lanRes.nextState) {
-            setState(lanRes.nextState);
-            notes.push(lanRes.message);
+        if (cur.wifiOn || cur.hotspotOn) {
+          if (cur.role === "client") {
+            const lanRes = await syncOverLan(cur, activeCloudFamily?.family.joinCode);
+            if (lanRes.ok && lanRes.nextState) {
+              setState(lanRes.nextState);
+              setLanConnected(true);
+              setLanConnectGuide(null);
+              notes.push(lanRes.message);
+            } else {
+              hasError = true;
+              setLanConnected(false);
+              notes.push(lanRes.message);
+            }
           } else {
-            hasError = true;
-            notes.push(lanRes.message);
+            notes.push(
+              cur.serverRunning
+                ? "A — Serwer: Android APK-da ýerli serwer açyk bolmaly. Brauzerden geçirmek üçin «Faýl» bölümini ulanyň."
+                : "Ýerli serwer ýapyk.",
+            );
           }
         } else {
-          notes.push(
-            state.serverRunning
-              ? "A — Serwer: Android APK-da ýerli serwer açyk bolmaly. Brauzerden geçirmek üçin «Faýl» bölümini ulanyň."
-              : "Ýerli serwer ýapyk.",
-          );
+          hasError = true;
+          notes.push("Wi-Fi ýa-da Hotspot usulyny açyň.");
         }
-      } else {
-        hasError = true;
-        notes.push("Wi-Fi ýa-da Hotspot usulyny açyň.");
-      }
 
-      setSyncStatus({
-        kind: hasError ? "err" : "ok",
-        text: notes.join(" · "),
-      });
-    } finally {
-      setSyncing(false);
-    }
+        setSyncStatus({
+          kind: hasError ? "err" : "ok",
+          text: notes.join(" · "),
+        });
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [activeCloudFamily?.family.joinCode, state, syncing],
+  );
+
+  const checkLanAndAutoSync = useCallback(
+    async (targetState?: OfflineState, forceAutoSync = false) => {
+      const cur = targetState ?? state;
+      if (!cur.wifiOn && !cur.hotspotOn) {
+        setLanConnected(false);
+        setLanConnectedAddr(null);
+        return false;
+      }
+      const probe = await probeLanServer(cur);
+      setLanConnected(probe.connected);
+      setLanConnectedAddr(probe.addr ?? null);
+      if (probe.connected) {
+        setLanConnectGuide(null);
+        if (cur.role === "client" && (forceAutoSync || !autoLanSyncedRef.current)) {
+          autoLanSyncedRef.current = true;
+          await handleSyncNow(cur);
+        }
+      }
+      return probe.connected;
+    },
+    [handleSyncNow, state],
+  );
+
+  useEffect(() => {
+    if ((tab !== "settings" && tab !== "phone") || (!state.wifiOn && !state.hotspotOn)) return;
+    void checkLanAndAutoSync();
+    const onReturn = () => {
+      if (document.visibilityState === "visible") {
+        void checkLanAndAutoSync(undefined, Boolean(lanConnectGuide));
+      }
+    };
+    const onNetChange = () => {
+      void checkLanAndAutoSync(undefined, true);
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener("online", onNetChange);
+    const navConn = (navigator as Navigator & { connection?: EventTarget }).connection;
+    navConn?.addEventListener?.("change", onNetChange);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener("online", onNetChange);
+      navConn?.removeEventListener?.("change", onNetChange);
+    };
+  }, [checkLanAndAutoSync, lanConnectGuide, state.hotspotOn, state.wifiOn, tab]);
+
+  const handleConnectLanNetwork = (kind: "hotspot" | "router") => {
+    const nextState: OfflineState = {
+      ...state,
+      role: "client",
+      hotspotOn: kind === "hotspot" ? true : state.hotspotOn,
+      wifiOn: kind === "router" ? true : state.wifiOn,
+    };
+    saveOfflineState(nextState);
+    setState(nextState);
+    setLanConnectGuide(kind);
+    void checkLanAndAutoSync(nextState, true).then((connected) => {
+      if (!connected) {
+        setSyncStatus({
+          kind: "info",
+          text:
+            kind === "hotspot"
+              ? "Telefonyň Wi-Fi bölüminden Hotspoty saýlaň — baglananyňyzdan soň awtomat sinhron ediler."
+              : "Telefonyň Wi-Fi bölüminden routeri saýlaň — baglananyňyzdan soň awtomat sinhron ediler.",
+        });
+      }
+    });
   };
 
   const makeExportName = () =>
@@ -513,6 +646,65 @@ function GapjykApp() {
     }
   };
 
+  const handleConfirmFirstPhone = async (familyName: string, memberName: string) => {
+    const cleanFam = familyName.trim() || "Gapjyk";
+    const cleanMem = memberName.trim() || "1-nji telefon";
+    const pair = /^\d{6}$/.test(state.serverPairCode)
+      ? state.serverPairCode
+      : String(Math.floor(100000 + Math.random() * 900000));
+    updateState((prev) => ({
+      ...prev,
+      setupDone: true,
+      role: "server",
+      familyName: cleanFam,
+      memberName: cleanMem,
+      serverPairCode: pair,
+      pairCode: pair,
+      serverRunning: true,
+      wifiOn: true,
+      hotspotOn: true,
+    }));
+    if (cloudUser && online && !activeCloudFamily) {
+      await createFamily(cleanFam, cleanMem, pair).catch(() => {});
+    }
+    setTab("home");
+  };
+
+  const handleConfirmSecondPhone = async (code: string) => {
+    const cleanCode = code.replace(/\D/g, "").slice(0, 6);
+    const demoIds = new Set(["salary", "food", "car"]);
+    const nextMember =
+      state.memberName && state.memberName !== "Merdan" ? state.memberName : "2-nji telefon";
+    updateState((prev) => ({
+      ...prev,
+      setupDone: true,
+      role: "client",
+      pairCode: cleanCode,
+      serverPairCode: cleanCode,
+      memberName:
+        prev.memberName && prev.memberName !== "Merdan" ? prev.memberName : "2-nji telefon",
+      wifiOn: true,
+      hotspotOn: true,
+      txs: prev.txs.every((t) => demoIds.has(t.id)) ? [] : prev.txs,
+    }));
+    if (cloudUser && online && !activeCloudFamily) {
+      await joinFamily(cleanCode, nextMember).catch(() => {});
+    }
+    setTab("home");
+  };
+
+  if (!state.setupDone) {
+    return (
+      <PhoneSetupGate
+        initialFamilyName={state.familyName}
+        initialMemberName={state.memberName === "Merdan" ? "" : state.memberName}
+        initialPairCode={state.pairCode}
+        onConfirmFirstPhone={handleConfirmFirstPhone}
+        onConfirmSecondPhone={handleConfirmSecondPhone}
+      />
+    );
+  }
+
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-lg flex-col bg-background font-sans text-foreground">
       <header className="flex items-center justify-between gap-4 border-b px-4 py-3">
@@ -523,12 +715,13 @@ function GapjykApp() {
           </span>
         </div>
         <Button
-          variant={tab === "settings" ? "secondary" : "ghost"}
+          variant={tab === "phone" ? "secondary" : "ghost"}
           size="sm"
           className="shrink-0 whitespace-nowrap"
-          onClick={() => setTab("settings")}
+          onClick={() => setTab("phone")}
         >
-          <Settings className="h-4 w-4" /> Sazlamalar
+          <Smartphone className="h-4 w-4" />{" "}
+          {state.role === "server" ? "1-nji telefon" : "2-nji telefon"}
         </Button>
       </header>
 
@@ -733,6 +926,10 @@ function GapjykApp() {
                   onExportShare={handleExportShare}
                   onExportDownload={handleExportDownload}
                   onImportFile={handleImportFile}
+                  lanConnected={lanConnected}
+                  lanConnectedAddr={lanConnectedAddr}
+                  lanConnectGuide={lanConnectGuide}
+                  onConnectLanNetwork={handleConnectLanNetwork}
                 />
               }
               onUpdateLocalProfile={(familyName, memberName) =>
@@ -772,6 +969,28 @@ function GapjykApp() {
               }}
             />
           </div>
+        )}
+        {tab === "phone" && (
+          <PhoneRoleView
+            state={state}
+            syncing={syncing}
+            syncStatus={syncStatus}
+            cloudSignedIn={Boolean(cloudUser)}
+            cloudFamily={activeCloudFamily}
+            cloudFamilyLoading={Boolean(cloudUser && familyQuery.isLoading)}
+            driveLoading={driveSync.driveLoading}
+            lanConnected={lanConnected}
+            lanConnectedAddr={lanConnectedAddr}
+            lanConnectGuide={lanConnectGuide}
+            onUpdateState={updateState}
+            onDriveConnect={handleDriveConnect}
+            onCreateCloudFamily={handleCreateCloudFamily}
+            onJoinCloudFamily={handleJoinCloudFamily}
+            onConnectLanNetwork={handleConnectLanNetwork}
+            onSyncNow={handleSyncNow}
+            onGoHome={() => setTab("home")}
+            onGoSettings={() => setTab("settings")}
+          />
         )}
       </main>
 
@@ -2060,6 +2279,492 @@ function SettingsView({
       )}
 
       {settingsTab === "sync" && <div className="space-y-4">{syncPanel}</div>}
+    </div>
+  );
+}
+
+// ---------- Ilkinji saýlaw ekrany (1-nji ýa-da 2-nji telefon) ----------
+function PhoneSetupGate({
+  initialFamilyName,
+  initialMemberName,
+  initialPairCode,
+  onConfirmFirstPhone,
+  onConfirmSecondPhone,
+}: {
+  initialFamilyName: string;
+  initialMemberName: string;
+  initialPairCode: string;
+  onConfirmFirstPhone: (familyName: string, memberName: string) => Promise<void>;
+  onConfirmSecondPhone: (code: string) => Promise<void>;
+}) {
+  const [role, setRole] = useState<"server" | "client" | null>(null);
+  const [famName, setFamName] = useState(
+    initialFamilyName && initialFamilyName !== "Gapjyk" ? initialFamilyName : "",
+  );
+  const [memName, setMemName] = useState(initialMemberName);
+  const [code, setCode] = useState(initialPairCode);
+  const [busy, setBusy] = useState(false);
+
+  const submitFirst = async () => {
+    setBusy(true);
+    try {
+      await onConfirmFirstPhone(famName, memName);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitSecond = async () => {
+    if (code.length !== 6) return;
+    setBusy(true);
+    try {
+      await onConfirmSecondPhone(code);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto flex min-h-screen w-full max-w-lg flex-col justify-center bg-background px-5 py-8 font-sans text-foreground">
+      <div className="space-y-5">
+        <div>
+          <div className="text-sm font-bold text-primary">Gapjyk</div>
+          <h1 className="mt-1 text-2xl font-extrabold tracking-tight">Bu telefon haýsy?</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Başlamazdan öň 1-nji ýa-da 2-nji telefon hökmünde saýlap makullaň.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3">
+          <button
+            type="button"
+            onClick={() => setRole("server")}
+            className={`rounded-2xl border p-4 text-left transition ${
+              role === "server"
+                ? "border-primary bg-primary/5 ring-2 ring-primary"
+                : "bg-card shadow-card hover:border-primary/40"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-base font-extrabold">1-nji telefon</span>
+              <span className="text-xs font-semibold text-primary">Maşgala döredýän</span>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Täze maşgala açýar we 2-nji telefon üçin 6 sanly jübütleme kody berýär.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRole("client")}
+            className={`rounded-2xl border p-4 text-left transition ${
+              role === "client"
+                ? "border-primary bg-primary/5 ring-2 ring-primary"
+                : "bg-card shadow-card hover:border-primary/40"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-base font-extrabold">2-nji telefon</span>
+              <span className="text-xs font-semibold text-primary">Goşulýan</span>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Diňe 1-nji telefonyň 6 sanly jübütleme kody bilen girýär — başga hiç zat gerek däl.
+            </p>
+          </button>
+        </div>
+
+        {role === "server" && (
+          <div className={`${card} space-y-3`}>
+            <label className="block text-xs font-semibold text-muted-foreground">
+              Maşgala ady
+              <input
+                className={`${input} mt-1 py-2.5 text-sm`}
+                placeholder="Mysal: Amanowlar"
+                value={famName}
+                onChange={(e) => setFamName(e.target.value)}
+              />
+            </label>
+            <label className="block text-xs font-semibold text-muted-foreground">
+              Siziň adyňyz
+              <input
+                className={`${input} mt-1 py-2.5 text-sm`}
+                placeholder="Mysal: Merdan"
+                value={memName}
+                onChange={(e) => setMemName(e.target.value)}
+              />
+            </label>
+            <Button
+              className="min-h-[48px] w-full text-sm font-bold"
+              disabled={busy || !famName.trim() || !memName.trim()}
+              onClick={() => void submitFirst()}
+            >
+              {busy ? "Açylýar…" : "Makulla we içine gir"}
+            </Button>
+          </div>
+        )}
+
+        {role === "client" && (
+          <div className={`${card} space-y-3`}>
+            <label className="block text-xs font-semibold text-muted-foreground">
+              1-nji telefonyň 6 sanly jübütleme kody
+              <input
+                className={`${input} mt-1 py-3 text-center text-xl font-extrabold tracking-widest tabular-nums`}
+                placeholder="000000"
+                inputMode="numeric"
+                maxLength={6}
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              />
+            </label>
+            <Button
+              className="min-h-[48px] w-full text-sm font-bold"
+              disabled={busy || code.length !== 6}
+              onClick={() => void submitSecond()}
+            >
+              {busy ? "Girilýär…" : "Makulla we içine gir"}
+            </Button>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Içine girenden soň Drive bilen sinhron etjek bolsaňyz, iki ulanyjy hem şol bir Google
+              hasabyny ulanmaly. Internetsiz üçin Hotspot ýa-da Router awtomat işleýär.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------- 1-nji ýa-da 2-nji telefon ----------
+function PhoneRoleView({
+  state,
+  syncing,
+  syncStatus,
+  cloudSignedIn,
+  cloudFamily,
+  cloudFamilyLoading,
+  driveLoading,
+  lanConnected,
+  lanConnectedAddr,
+  lanConnectGuide,
+  onUpdateState,
+  onDriveConnect,
+  onCreateCloudFamily,
+  onJoinCloudFamily,
+  onConnectLanNetwork,
+  onSyncNow,
+  onGoHome,
+  onGoSettings,
+}: {
+  state: OfflineState;
+  syncing: boolean;
+  syncStatus: { kind: "ok" | "err" | "info"; text: string } | null;
+  cloudSignedIn: boolean;
+  cloudFamily: { family: Family; members: Member[] } | null;
+  cloudFamilyLoading: boolean;
+  driveLoading: boolean;
+  lanConnected: boolean;
+  lanConnectedAddr: string | null;
+  lanConnectGuide: "hotspot" | "router" | null;
+  onUpdateState: (updater: (prev: OfflineState) => OfflineState) => void;
+  onDriveConnect: () => Promise<void>;
+  onCreateCloudFamily: (familyName: string, memberName: string) => Promise<void>;
+  onJoinCloudFamily: (code: string, memberName: string) => Promise<void>;
+  onConnectLanNetwork: (kind: "hotspot" | "router") => void;
+  onSyncNow: () => Promise<void>;
+  onGoHome: () => void;
+  onGoSettings: () => void;
+}) {
+  const [famName, setFamName] = useState(state.familyName);
+  const [memName, setMemName] = useState(state.memberName);
+  const [joinCode, setJoinCode] = useState(state.pairCode);
+  const [busy, setBusy] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const runAction = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeCode = cloudFamily?.family.joinCode || state.serverPairCode;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h1 className="text-xl font-extrabold">1-nji ýa-da 2-nji telefon</h1>
+        <Button variant="ghost" size="sm" onClick={onGoSettings} className="text-xs">
+          Sazlamalar
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <Button
+          variant={state.role === "server" ? "default" : "outline"}
+          aria-pressed={state.role === "server"}
+          className="min-h-[48px] flex-col gap-0.5 py-2 text-xs font-bold"
+          onClick={() => onUpdateState((prev) => ({ ...prev, role: "server" }))}
+        >
+          <span>1-nji telefon</span>
+          <span className="text-[11px] font-normal opacity-80">Maşgala döredýän</span>
+        </Button>
+        <Button
+          variant={state.role === "client" ? "default" : "outline"}
+          aria-pressed={state.role === "client"}
+          className="min-h-[48px] flex-col gap-0.5 py-2 text-xs font-bold"
+          onClick={() => onUpdateState((prev) => ({ ...prev, role: "client" }))}
+        >
+          <span>2-nji telefon</span>
+          <span className="text-[11px] font-normal opacity-80">Goşulýan</span>
+        </Button>
+      </div>
+
+      <div className={`${card} space-y-3`}>
+        <label className="block text-xs font-semibold text-muted-foreground">
+          Siziň adyňyz
+          <input
+            className={`${input} mt-1 py-2 text-sm`}
+            placeholder="Mysal: Merdan"
+            value={memName}
+            onChange={(e) => {
+              const v = e.target.value;
+              setMemName(v);
+              if (v.trim()) {
+                onUpdateState((prev) => ({ ...prev, memberName: v.trim() }));
+              }
+            }}
+          />
+        </label>
+
+        {state.role === "server" && (
+          <label className="block text-xs font-semibold text-muted-foreground">
+            Maşgala ady
+            <input
+              className={`${input} mt-1 py-2 text-sm`}
+              placeholder="Mysal: Amanowlar"
+              value={famName}
+              onChange={(e) => {
+                const v = e.target.value;
+                setFamName(v);
+                if (v.trim()) {
+                  onUpdateState((prev) => ({ ...prev, familyName: v.trim() }));
+                }
+              }}
+            />
+          </label>
+        )}
+      </div>
+
+      {state.role === "server" ? (
+        <div className={`${card} space-y-3`}>
+          <h2 className="font-bold">6 sanly jübütleme kody</h2>
+          <div className="flex items-center justify-between rounded-xl bg-secondary p-3">
+            <span className="text-xl font-extrabold tracking-widest tabular-nums text-primary">
+              {activeCode}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(activeCode)
+                  .then(() => {
+                    setCopiedCode(true);
+                    setTimeout(() => setCopiedCode(false), 2000);
+                  })
+                  .catch(() => {});
+              }}
+              className="inline-flex items-center gap-1 text-xs font-bold text-primary"
+            >
+              {copiedCode ? (
+                <>
+                  <Check className="h-4 w-4 text-income" /> Göçürildi
+                </>
+              ) : (
+                <>
+                  <Copy className="h-4 w-4" /> Göçür
+                </>
+              )}
+            </button>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            2-nji telefon şu 6 sanly kody ýazyp göni girip biler. Google Drive bilen sinhron etjek
+            bolsaňyz iki telefonda hem şol bir Google hasabyny açyň.
+          </p>
+
+          {cloudFamilyLoading ? (
+            <div className="h-10 animate-pulse rounded-xl bg-secondary" />
+          ) : cloudFamily ? (
+            <div className="rounded-xl bg-income/10 p-3 text-xs font-semibold text-income">
+              Bulut maşgalasy işjeň: {cloudFamily.family.name}
+            </div>
+          ) : cloudSignedIn ? (
+            <Button
+              className="min-h-[44px] w-full"
+              disabled={busy || !famName.trim() || !memName.trim()}
+              onClick={() =>
+                void runAction(() => onCreateCloudFamily(famName.trim(), memName.trim()))
+              }
+            >
+              {busy ? "Döredilýär…" : "Bulutda hem döretmek"}
+            </Button>
+          ) : (
+            <GoogleSignInButton
+              label="Google bilen birik (Drive / Bulut üçin)"
+              disabled={driveLoading || syncing}
+              onClick={() => void onDriveConnect()}
+            />
+          )}
+
+          <label className="flex min-h-[44px] cursor-pointer items-center justify-between border-t pt-2 text-sm font-medium">
+            <span>
+              {state.serverRunning ? "Ýerli serwer (Hotspot/Wi-Fi): açyk" : "Ýerli serwer: ýapyk"}
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Ýerli serwer"
+              checked={state.serverRunning}
+              onChange={(e) =>
+                onUpdateState((prev) => ({
+                  ...prev,
+                  serverRunning: e.target.checked,
+                  hotspotOn: e.target.checked ? true : prev.hotspotOn,
+                }))
+              }
+              className="h-5 w-5 accent-primary"
+            />
+          </label>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className={`${card} space-y-3`}>
+            <h2 className="font-bold">1-nji telefonyň 6 sanly kody</h2>
+            <input
+              className={`${input} py-2.5 text-center text-lg font-extrabold tracking-widest tabular-nums`}
+              placeholder="000000"
+              inputMode="numeric"
+              maxLength={6}
+              value={joinCode}
+              onChange={(e) => {
+                const v = e.target.value.replace(/\D/g, "").slice(0, 6);
+                setJoinCode(v);
+                onUpdateState((prev) => ({ ...prev, pairCode: v, serverPairCode: v }));
+              }}
+            />
+
+            {cloudFamilyLoading ? (
+              <div className="h-10 animate-pulse rounded-xl bg-secondary" />
+            ) : cloudFamily ? (
+              <div className="rounded-xl bg-income/10 p-3 text-xs font-semibold text-income">
+                «{cloudFamily.family.name}» maşgalasyna goşuldyňyz.
+              </div>
+            ) : cloudSignedIn ? (
+              <Button
+                className="min-h-[44px] w-full"
+                disabled={busy || joinCode.length !== 6}
+                onClick={() =>
+                  void runAction(() =>
+                    onJoinCloudFamily(joinCode, memName.trim() || "2-nji telefon"),
+                  )
+                }
+              >
+                {busy ? "Goşulýar…" : "6 sanly kod bilen buluta birik"}
+              </Button>
+            ) : (
+              <GoogleSignInButton
+                label="Google bilen birik (Drive / Bulut üçin)"
+                disabled={driveLoading || syncing}
+                onClick={() => void onDriveConnect()}
+              />
+            )}
+
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Google Drive arkaly sinhronlamak üçin 1-nji telefon bilen şol bir Google hasabyna
+              giriň.
+            </p>
+          </div>
+
+          <div className={`${card} space-y-3`}>
+            <div>
+              <h2 className="font-bold">Hotspot ýa-da Router (internetsiz)</h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Baglananyňyzdan soň «Baglandy» görkezilip awtomat sinhron ediler.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-[44px] text-xs"
+                onClick={() => onConnectLanNetwork("hotspot")}
+              >
+                <Smartphone className="h-4 w-4 text-primary" /> Hotspota baglan
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-[44px] text-xs"
+                onClick={() => onConnectLanNetwork("router")}
+              >
+                <Wifi className="h-4 w-4 text-primary" /> Routere baglan
+              </Button>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-muted-foreground">Baglanyşyk ýagdaýy:</span>
+              {lanConnected ? (
+                <span className="inline-flex items-center gap-1 font-bold text-income">
+                  <Check className="h-3.5 w-3.5" /> Baglandy
+                  {lanConnectedAddr ? ` · ${lanConnectedAddr}` : ""}
+                </span>
+              ) : (
+                <span className="font-semibold text-muted-foreground">
+                  {state.wifiOn || state.hotspotOn ? "Garaşylýar" : "Saýlanmadyk"}
+                </span>
+              )}
+            </div>
+
+            {lanConnectGuide && !lanConnected && (
+              <p className="rounded-xl bg-secondary p-3 text-xs leading-relaxed text-secondary-foreground">
+                {lanConnectGuide === "hotspot"
+                  ? "Telefonyň Sazlamalar → Wi-Fi bölüminden 1-nji telefonyň Hotspotyna baglanyň. Baglananyňyzdan soň bu ýere dolanyň — «Baglandy» diýlip awtomat sinhron ediler."
+                  : "Telefonyň Sazlamalar → Wi-Fi bölüminden routeriňize baglanyň. Baglananyňyzdan soň bu ýere dolanyň — «Baglandy» diýlip awtomat sinhron ediler."}
+              </p>
+            )}
+
+            <Button
+              className="min-h-[44px] w-full"
+              disabled={syncing}
+              onClick={() => void onSyncNow()}
+            >
+              <RefreshCw className={syncing ? "animate-spin" : ""} />{" "}
+              {syncing ? "Sinhronlaşýar…" : "Sinhronla"}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {syncStatus && (
+        <p
+          role="status"
+          className={`rounded-xl p-3 text-xs font-semibold ${
+            syncStatus.kind === "err"
+              ? "bg-expense/15 text-expense"
+              : syncStatus.kind === "ok"
+                ? "bg-income/15 text-income"
+                : "bg-secondary text-secondary-foreground"
+          }`}
+        >
+          {syncStatus.text}
+        </p>
+      )}
+
+      <Button variant="outline" className="min-h-[44px] w-full" onClick={onGoHome}>
+        Baş sahypa geç
+      </Button>
     </div>
   );
 }
