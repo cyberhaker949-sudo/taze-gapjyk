@@ -1,0 +1,18 @@
+workflows:
+  gapjyk-android-apk:
+    name: Gapjyk Android APK
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      java: 17
+    scripts:
+      - name: Set up local.properties
+        script: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/android-app/local.properties"
+      - name: Build signed Gapjyk APK
+        script: |
+          cd "$CM_BUILD_DIR/android-app"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+    artifacts:
+      - android-app/app/build/outputs/apk/release/*.apk
